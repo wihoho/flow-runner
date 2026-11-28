@@ -123,11 +123,80 @@ jobs:
           elif [ $R = 0 ]; then R=1; echo "archive missing" >> qc/ios/release_build.log; fi
           echo $R > qc/ios/release_exit; echo $(( $(date +%s) - T0 )) > qc/ios/release_secs
           echo "release exit $R in $(cat qc/ios/release_secs) s"
+      - name: Signed IPA + App Store Connect upload
+        if: contains(inputs.steps, 'sign')
+        working-directory: app
+        run: |
+          set +e
+          T0=$(date +%s)
+          KEYS="$PWD/.scout/apple-keys"
+          if [ ! -f "$KEYS/asc.json" ]; then
+            echo "missing asc.json" > qc/ios/signed_upload.log
+            echo 1 > qc/ios/signed_exit
+            exit 0
+          fi
+          eval "$(python3 -c '
+          import json, shlex
+          from pathlib import Path
+          c = json.loads(Path(".scout/apple-keys/asc.json").read_text())
+          p8 = Path(".scout/apple-keys") / Path(c["private_key_path"]).name
+          print("KEY_ID=" + shlex.quote(c["key_id"]))
+          print("ISSUER_ID=" + shlex.quote(c["issuer_id"]))
+          print("TEAM_ID=" + shlex.quote(c["team_id"]))
+          print("P8_PATH=" + shlex.quote(str(p8.resolve())))
+          p12 = Path(".scout/apple-keys") / Path(c.get("cert_path", "")).name if c.get("cert_path") else None
+          print("P12_PATH=" + shlex.quote(str(p12.resolve()) if p12 and p12.is_file() else ""))
+          print("P12_PASS=" + shlex.quote(c.get("cert_password", "")))
+          ')"
+          KC=""
+          if [ -n "$P12_PATH" ]; then
+            KC="$RUNNER_TEMP/scout-signing.keychain-db"
+            KC_PASS="scout-$RANDOM-$RANDOM"
+            security create-keychain -p "$KC_PASS" "$KC"
+            security set-keychain-settings -lut 21600 "$KC"
+            security unlock-keychain -p "$KC_PASS" "$KC"
+            security import "$P12_PATH" -k "$KC" -P "$P12_PASS" -T /usr/bin/codesign -T /usr/bin/xcodebuild
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC"
+            security list-keychains -d user -s "$KC" login.keychain-db
+          fi
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          EOF
+          (
+            flutter build ios --release --no-codesign $DEF
+            WS=""
+            if [ -d ios/Runner.xcworkspace ]; then PROJ="-workspace ios/Runner.xcworkspace"; else PROJ="-project ios/Runner.xcodeproj"; fi
+            xcodebuild $PROJ -scheme Runner -configuration Release -destination 'generic/platform=iOS' \
+              -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+              DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
+              -authenticationKeyPath "$P8_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" \
+              -allowProvisioningUpdates archive
+            xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
+              -authenticationKeyPath "$P8_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" \
+              -allowProvisioningUpdates
+          ) > qc/ios/signed_upload.log 2>&1
+          R=$?
+          [ -n "$KC" ] && security delete-keychain "$KC" >/dev/null 2>&1 || true
+          rm -rf "$KEYS" "$RUNNER_TEMP/Runner.xcarchive" "$RUNNER_TEMP/export" "$RUNNER_TEMP/ExportOptions.plist"
+          echo $R > qc/ios/signed_exit; echo $(( $(date +%s) - T0 )) > qc/ios/signed_secs
+          echo "signed exit $R in $(cat qc/ios/signed_secs) s"
       - name: Encrypt the results
         if: always()
         env:
           SCOUT_KEY: ${{ secrets.SCOUT_KEY }}
         run: |
+          rm -rf app/.scout/apple-keys
           mkdir -p out app/qc
           tar -C app -cz qc | "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -out out/result.bin
           rm -rf app
