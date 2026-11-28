@@ -1,0 +1,126 @@
+# Play Scout public flow runner (owner 2026-11-28 "Do A"): standard GitHub runners are free on public repos.
+# Nothing private lives here: the app source arrives as an AES-encrypted release asset (job.bin) and every result
+# leaves as an encrypted artifact; only the SCOUT_KEY secret opens either. Logs print no app name, code or output.
+# Written by Play Scout (scout/ghpub.py); edits here are overwritten.
+name: flows
+run-name: flows ${{ inputs.job }}
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: job id
+        required: true
+      flutter:
+        description: Flutter version
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: ${{ inputs.job }}
+jobs:
+  flows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space (the emulator image does not fit otherwise)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift /usr/local/julia* || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
+      - name: Fetch and decrypt the job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCOUT_KEY: ${{ secrets.SCOUT_KEY }}
+          JOB: ${{ inputs.job }}
+        run: |
+          set -e
+          gh release download jobs -R "$GITHUB_REPOSITORY" -p "$JOB.bin" -D "$RUNNER_TEMP"
+          mkdir -p app
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -in "$RUNNER_TEMP/$JOB.bin" | tar -xz -C app
+          rm -f "$RUNNER_TEMP/$JOB.bin"
+          ls app >/dev/null
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ inputs.flutter }}
+          channel: stable
+          cache: true
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Build the flow-test APK
+        working-directory: app
+        run: |
+          mkdir -p qc/flows/shots qc/flows/outputs
+          DEF=""
+          if [ -f .scout/defines.json ]; then DEF="--dart-define-from-file=$PWD/.scout/defines.json"; fi
+          set +e
+          ( flutter pub get && flutter build apk --debug --target=integration_test/flows_test.dart $DEF ) > qc/flows/build.log 2>&1
+          echo $? > qc/flows/build_exit
+          set -e
+          echo "build exit $(cat qc/flows/build_exit)"
+          # 2026-11-14: free the Gradle + Kotlin daemons before the emulator starts (runners died of memory otherwise)
+          (cd android && ./gradlew --stop) >/dev/null 2>&1 || true
+          pkill -f KotlinCompileDaemon || true
+          free -m | sed -n 2,3p
+          grep -oE 'applicationId\s*=?\s*"[A-Za-z0-9_.]+"' android/app/build.gradle* | head -1 | grep -oE '"[^"]+"' | tr -d '"' > "$RUNNER_TEMP/pkg"
+          cat > "$RUNNER_TEMP/qc.sh" <<'EOF'
+          set -u
+          cd app
+          PKG=$(cat "$RUNNER_TEMP/pkg")
+          S=emulator-5554
+          [ "$(cat qc/flows/build_exit)" = 0 ] || { echo 1 > qc/flows/exit_code; echo 0 > qc/flows/secs; cp qc/flows/build.log qc/flows/drive.log; exit 0; }
+          ( while sleep 15; do echo "[mem] $(free -m | awk 'NR==2{print "used "$3" / "$2" MB, available "$7}; NR==3{print "swap "$3" MB"}' | tr '\n' ' ')"; done ) &
+          MON=$!
+          adb -s $S uninstall "$PKG" >/dev/null 2>&1 || true
+          adb -s $S shell 'rm -f /data/local/tmp/qc_flow_*.mp4; touch /data/local/tmp/qc_rec_on'
+          adb -s $S shell 'i=0; while [ -f /data/local/tmp/qc_rec_on ]; do screenrecord --bit-rate 3000000 --time-limit 170 /data/local/tmp/qc_flow_$i.mp4; i=$((i+1)); done' >/dev/null 2>&1 &
+          REC=$!
+          T0=$(date +%s)
+          QC_SHOTS="$PWD/qc/flows/shots" timeout 1500 flutter drive --driver=test_driver/integration_test.dart \
+            --target=integration_test/flows_test.dart -d $S --keep-app-running \
+            --use-application-binary=build/app/outputs/flutter-apk/app-debug.apk > qc/flows/drive.log 2>&1
+          echo $? > qc/flows/exit_code
+          echo $(( $(date +%s) - T0 )) > qc/flows/secs
+          echo "flows exit $(cat qc/flows/exit_code) in $(cat qc/flows/secs) s"
+          adb -s $S logcat -d -b crash > qc/flows/crash.log 2>&1 || true
+          adb -s $S shell rm -f /data/local/tmp/qc_rec_on; adb -s $S shell pkill -INT screenrecord || true
+          sleep 4; kill $REC $MON 2>/dev/null || true
+          for f in $(adb -s $S shell ls /data/local/tmp/ | tr -d '\r' | grep -E '^qc_flow_[0-9]+\.mp4$'); do adb -s $S pull /data/local/tmp/$f qc/flows/$f >/dev/null 2>&1; done
+          for f in $(adb -s $S shell run-as "$PKG" ls app_flutter/qc_outputs 2>/dev/null | tr -d '\r'); do
+            adb -s $S exec-out run-as "$PKG" cat "app_flutter/qc_outputs/$f" > "qc/flows/outputs/$f"
+          done
+          exit 0
+          EOF
+      - name: Run the flows on an Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 2048M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash "$RUNNER_TEMP/qc.sh"
+      - name: Encrypt the results
+        if: always()
+        env:
+          SCOUT_KEY: ${{ secrets.SCOUT_KEY }}
+        run: |
+          mkdir -p out app/qc/flows
+          tar -C app -cz qc | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -out out/result.bin
+          rm -rf app
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: out/result.bin
+          retention-days: 1
