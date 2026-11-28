@@ -1,6 +1,8 @@
-# iOS Scout pilot (2026-11-28): same scheme as flows.yml, on GitHub's free macOS runner (free on public repos).
-# App source arrives AES-encrypted (release asset jobs/<id>.bin); results leave as an encrypted artifact.
+# iOS Scout cloud worker (2026-11-28): iOS checks, Simulator flows and an unsigned release archive on GitHub's
+# free macOS runner (standard runners are free on public repos). Same scheme as Play Scout's flows.yml:
+# the app source arrives AES-encrypted as release asset jobs/<id>.bin, results leave as an encrypted artifact.
 # Logs print no app name, code or output.
+# Written by iOS Scout (ios-scout/gh_worker.py setup); edits here are overwritten.
 name: ios-flows
 run-name: ios-flows ${{ inputs.job }}
 on:
@@ -12,14 +14,20 @@ on:
       flutter:
         description: Flutter version
         required: true
+      steps:
+        description: comma list of checks,flows,release
+        required: false
+        default: checks,flows,release
 permissions:
   contents: read
 concurrency:
   group: ${{ inputs.job }}
 jobs:
-  flows:
+  ios:
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      STEPS: ${{ inputs.steps }}
     steps:
       - name: Toolchain
         run: |
@@ -36,13 +44,15 @@ jobs:
           mkdir -p app
           "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -in "$RUNNER_TEMP/$JOB.bin" | tar -xz -C app
           rm -f "$RUNNER_TEMP/$JOB.bin"
-          ls app >/dev/null
+          mkdir -p app/qc/ios app/qc/flows/shots app/qc/flows/outputs
+          if [ -f app/.scout/defines.json ]; then echo "DEF=--dart-define-from-file=$PWD/app/.scout/defines.json" >> "$GITHUB_ENV"; else echo "DEF=" >> "$GITHUB_ENV"; fi
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ inputs.flutter }}
           channel: stable
           cache: true
       - name: Boot an iPhone simulator
+        if: contains(inputs.steps, 'flows')
         run: |
           UDID=$(xcrun simctl list devices available -j | python3 -c "
           import json,sys
@@ -51,48 +61,74 @@ jobs:
           c=c or [(k,x) for k,v in d.items() if 'iOS' in k for x in v if x['name'].startswith('iPhone')]
           c.sort(key=lambda t:t[0]); print(c[-1][1]['udid'])")
           echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl list devices -j | python3 -c "
+          import json,sys
+          for k,v in json.load(sys.stdin)['devices'].items():
+            for x in v:
+              if x['udid']=='$UDID': print(k.split('.')[-1], x['name'])" > app/qc/ios/simulator
           xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b >/dev/null
           echo booted
-      - name: Release build check (no signing)
+      - name: Checks (pub get, analyze, unit tests)
+        if: contains(inputs.steps, 'checks')
         working-directory: app
         run: |
-          mkdir -p qc/flows/shots qc/flows/outputs
-          DEF=""
-          if [ -f .scout/defines.json ]; then DEF="--dart-define-from-file=$PWD/.scout/defines.json"; fi
+          set +e
           T0=$(date +%s)
-          set +e
-          ( flutter pub get && flutter build ios --release --no-codesign $DEF ) > qc/flows/release_build.log 2>&1
-          echo $? > qc/flows/release_build_exit
-          echo $(( $(date +%s) - T0 )) > qc/flows/release_build_secs
-          echo "release build exit $(cat qc/flows/release_build_exit) in $(cat qc/flows/release_build_secs) s"
-      - name: Run the flows on the simulator
+          flutter pub get > qc/ios/checks.log 2>&1; R=$?
+          if [ $R = 0 ]; then
+            echo "== flutter analyze (errors only fail) ==" >> qc/ios/checks.log
+            flutter analyze --no-fatal-infos --no-fatal-warnings >> qc/ios/checks.log 2>&1; R=$?
+          fi
+          if [ $R = 0 ] && [ -d test ] && ls test/*_test.dart >/dev/null 2>&1; then
+            echo "== flutter test ==" >> qc/ios/checks.log
+            flutter test >> qc/ios/checks.log 2>&1; R=$?
+          fi
+          echo $R > qc/ios/checks_exit; echo $(( $(date +%s) - T0 )) > qc/ios/checks_secs
+          echo "checks exit $R in $(cat qc/ios/checks_secs) s"
+      - name: Flows on the simulator
+        if: contains(inputs.steps, 'flows')
         working-directory: app
         run: |
           set +e
-          DEF=""
-          if [ -f .scout/defines.json ]; then DEF="--dart-define-from-file=$PWD/.scout/defines.json"; fi
+          if [ ! -f integration_test/flows_test.dart ]; then echo none > qc/flows/skipped; echo "no flows"; exit 0; fi
           BID=$(grep -E 'PRODUCT_BUNDLE_IDENTIFIER = [^;]+;' ios/Runner.xcodeproj/project.pbxproj | grep -v Tests | head -1 | sed -E 's/.*= ([^;]+);/\1/')
           xcrun simctl io "$UDID" recordVideo --codec=h264 --force qc/flows/qc_flow_0.mp4 >/dev/null 2>&1 &
           REC=$!
           T0=$(date +%s)
-          QC_SHOTS="$PWD/qc/flows/shots" perl -e 'alarm shift; exec @ARGV' 2400 flutter drive --driver=test_driver/integration_test.dart \
+          QC_SHOTS="$PWD/qc/flows/shots" perl -e 'alarm shift; exec @ARGV' 2700 flutter drive --driver=test_driver/integration_test.dart \
             --target=integration_test/flows_test.dart -d "$UDID" --keep-app-running $DEF > qc/flows/drive.log 2>&1
           echo $? > qc/flows/exit_code
           echo $(( $(date +%s) - T0 )) > qc/flows/secs
           echo "flows exit $(cat qc/flows/exit_code) in $(cat qc/flows/secs) s"
           kill -INT $REC 2>/dev/null; sleep 3
-          C=$(xcrun simctl get_app_container "$UDID" "$BID" data 2>/dev/null || true)
-          [ -n "$C" ] && [ -d "$C/Documents/qc_outputs" ] && cp -R "$C/Documents/qc_outputs/." qc/flows/outputs/ || true
-          ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i runner | while read f; do cat ~/Library/Logs/DiagnosticReports/"$f"; done > qc/flows/crash.log || true
+          xcrun simctl io "$UDID" screenshot qc/flows/sim_proof.png >/dev/null 2>&1
+          C=$(xcrun simctl get_app_container "$UDID" "$BID" data 2>/dev/null)
+          [ -n "$C" ] && [ -d "$C/Documents/qc_outputs" ] && cp -R "$C/Documents/qc_outputs/." qc/flows/outputs/
+          for f in ~/Library/Logs/DiagnosticReports/*Runner*; do [ -f "$f" ] && cat "$f"; done > qc/flows/crash.log 2>/dev/null
           echo "shots $(ls qc/flows/shots | wc -l) outputs $(ls qc/flows/outputs | wc -l)"
           exit 0
+      - name: Unsigned release archive
+        if: contains(inputs.steps, 'release')
+        working-directory: app
+        run: |
+          set +e
+          T0=$(date +%s)
+          flutter build ipa --release --no-codesign $DEF > qc/ios/release_build.log 2>&1; R=$?
+          A=build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
+          if [ $R = 0 ] && [ -d "$A" ]; then
+            ditto -c -k --keepParent "$A" qc/ios/Runner-unsigned.app.zip
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' -c 'Print :CFBundleVersion' -c 'Print :CFBundleIdentifier' -c 'Print :MinimumOSVersion' "$A/Info.plist" > qc/ios/app_info 2>&1
+            du -sk "$A" | cut -f1 > qc/ios/app_kb
+          elif [ $R = 0 ]; then R=1; echo "archive missing" >> qc/ios/release_build.log; fi
+          echo $R > qc/ios/release_exit; echo $(( $(date +%s) - T0 )) > qc/ios/release_secs
+          echo "release exit $R in $(cat qc/ios/release_secs) s"
       - name: Encrypt the results
         if: always()
         env:
           SCOUT_KEY: ${{ secrets.SCOUT_KEY }}
         run: |
-          mkdir -p out app/qc/flows
+          mkdir -p out app/qc
           tar -C app -cz qc | "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -out out/result.bin
           rm -rf app
           ls -l out
