@@ -15,7 +15,7 @@ on:
         description: Flutter version
         required: true
       steps:
-        description: comma list of checks,flows,release
+        description: comma list of checks,flows,shots,release,sign,mac
         required: false
         default: checks,flows,release
 permissions:
@@ -44,7 +44,7 @@ jobs:
           mkdir -p app
           "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -in "$RUNNER_TEMP/$JOB.bin" | tar -xz -C app
           rm -f "$RUNNER_TEMP/$JOB.bin"
-          mkdir -p app/qc/ios app/qc/flows/shots app/qc/flows/outputs app/qc/flows/fail
+          mkdir -p app/qc/ios app/qc/flows/shots app/qc/flows/outputs app/qc/flows/fail app/qc/shots/raw app/qc/mac
           if [ -f app/.scout/defines.json ]; then echo "DEF=--dart-define-from-file=$PWD/app/.scout/defines.json" >> "$GITHUB_ENV"; else echo "DEF=" >> "$GITHUB_ENV"; fi
       - uses: subosito/flutter-action@v2
         with:
@@ -176,6 +176,61 @@ jobs:
           elif [ $R = 0 ]; then R=1; echo "archive missing" >> qc/ios/release_build.log; fi
           echo $R > qc/ios/release_exit; echo $(( $(date +%s) - T0 )) > qc/ios/release_secs
           echo "release exit $R in $(cat qc/ios/release_secs) s"
+      - name: Store screenshots (iPhone 6.9 inch)
+        if: contains(inputs.steps, 'shots')
+        working-directory: app
+        run: |
+          set +e
+          if [ ! -f test/screenshots_test.dart ] || [ ! -f .scout/ios_shots_patch.py ]; then echo none > qc/shots/skipped; echo "no screenshot test"; exit 0; fi
+          export FLUTTER_ROOT="$(cd "$(dirname "$(which flutter)")/.." && pwd)"
+          T0=$(date +%s)
+          flutter pub get > qc/shots/shots.log 2>&1
+          python3 .scout/ios_shots_patch.py . >> qc/shots/shots.log 2>&1 && \
+            SHOTS_OUT="$PWD/qc/shots/raw" flutter test test/_ios_shots_test.dart >> qc/shots/shots.log 2>&1
+          echo $? > qc/shots/exit_code
+          for f in qc/shots/raw/*.png; do [ -f "$f" ] && mv "$f" "qc/shots/storeshot_$(basename "$f")"; done
+          rm -f test/_ios_shots_test.dart
+          echo $(( $(date +%s) - T0 )) > qc/shots/secs
+          echo "shots exit $(cat qc/shots/exit_code): $(ls qc/shots/storeshot_*.png 2>/dev/null | wc -l) images in $(cat qc/shots/secs) s"
+      - name: Mac app (build, launch, flows)
+        if: contains(inputs.steps, 'mac')
+        working-directory: app
+        run: |
+          set +e
+          if [ ! -d macos ]; then echo none > qc/mac/skipped; echo "no macos/"; exit 0; fi
+          T0=$(date +%s)
+          flutter config --enable-macos-desktop >/dev/null 2>&1
+          flutter pub get > qc/mac/build.log 2>&1
+          flutter build macos --release $DEF >> qc/mac/build.log 2>&1; R=$?
+          APP=$(ls -d build/macos/Build/Products/Release/*.app 2>/dev/null | head -1)
+          if [ $R = 0 ] && [ -n "$APP" ]; then
+            ditto -c -k --keepParent "$APP" qc/mac/app-unsigned.zip
+            for k in CFBundleShortVersionString CFBundleVersion CFBundleIdentifier LSMinimumSystemVersion LSApplicationCategoryType CFBundleName; do
+              /usr/libexec/PlistBuddy -c "Print :$k" "$APP/Contents/Info.plist" 2>/dev/null || echo "?"
+            done > qc/mac/app_info
+            du -sk "$APP" | cut -f1 > qc/mac/app_kb
+            codesign -d --entitlements - --xml "$APP" > qc/mac/entitlements.plist 2>/dev/null
+            # Launch check: the release app must open and stay open; keep a picture of its window.
+            BIN="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+            "$BIN" > qc/mac/launch.log 2>&1 &
+            PID=$!
+            sleep 25
+            screencapture -x qc/mac/launch.png >/dev/null 2>&1
+            if kill -0 $PID 2>/dev/null; then echo alive > qc/mac/launch_ok; kill $PID 2>/dev/null; fi
+            for f in ~/Library/Logs/DiagnosticReports/*.ips; do [ -f "$f" ] && cat "$f"; done > qc/mac/crash.log 2>/dev/null
+          elif [ $R = 0 ]; then R=1; echo "app missing" >> qc/mac/build.log; fi
+          echo $R > qc/mac/build_exit
+          echo "mac build exit $R, launch $( [ -f qc/mac/launch_ok ] && echo ok || echo FAILED )"
+          # The app's own flows, as a desktop app (same tests as iPhone/Android).
+          if [ $R = 0 ] && [ -f integration_test/flows_test.dart ]; then
+            T1=$(date +%s)
+            perl -e 'alarm shift; exec @ARGV' 2400 flutter test integration_test/flows_test.dart -d macos $DEF > qc/mac/flows.log 2>&1
+            echo $? > qc/mac/flows_exit
+            echo $(( $(date +%s) - T1 )) > qc/mac/flows_secs
+            screencapture -x qc/mac/flows_end.png >/dev/null 2>&1
+            echo "mac flows exit $(cat qc/mac/flows_exit) in $(cat qc/mac/flows_secs) s"
+          fi
+          echo $(( $(date +%s) - T0 )) > qc/mac/secs
       - name: Signed IPA + App Store Connect upload
         if: contains(inputs.steps, 'sign')
         working-directory: app
