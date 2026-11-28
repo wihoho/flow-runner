@@ -69,14 +69,14 @@ jobs:
       - name: Run the flows on the simulator
         working-directory: app
         run: |
-          set -u
+          set +e
           DEF=""
           if [ -f .scout/defines.json ]; then DEF="--dart-define-from-file=$PWD/.scout/defines.json"; fi
           BID=$(grep -E 'PRODUCT_BUNDLE_IDENTIFIER = [^;]+;' ios/Runner.xcodeproj/project.pbxproj | grep -v Tests | head -1 | sed -E 's/.*= ([^;]+);/\1/')
           xcrun simctl io "$UDID" recordVideo --codec=h264 --force qc/flows/qc_flow_0.mp4 >/dev/null 2>&1 &
           REC=$!
           T0=$(date +%s)
-          QC_SHOTS="$PWD/qc/flows/shots" timeout 2400 flutter drive --driver=test_driver/integration_test.dart \
+          QC_SHOTS="$PWD/qc/flows/shots" perl -e 'alarm shift; exec @ARGV' 2400 flutter drive --driver=test_driver/integration_test.dart \
             --target=integration_test/flows_test.dart -d "$UDID" --keep-app-running $DEF > qc/flows/drive.log 2>&1
           echo $? > qc/flows/exit_code
           echo $(( $(date +%s) - T0 )) > qc/flows/secs
