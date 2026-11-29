@@ -13,6 +13,10 @@ on:
       flutter:
         description: Flutter version
         required: true
+      steps:
+        description: comma list of checks,flows,walk,release,shots
+        required: false
+        default: flows
 permissions:
   contents: read
 concurrency:
@@ -20,7 +24,9 @@ concurrency:
 jobs:
   flows:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      STEPS: ${{ inputs.steps }}
     steps:
       - name: Free disk space (the emulator image does not fit otherwise)
         run: |
@@ -36,9 +42,14 @@ jobs:
         run: |
           set -e
           gh release download jobs -R "$GITHUB_REPOSITORY" -p "$JOB.bin" -D "$RUNNER_TEMP"
-          mkdir -p app
+          mkdir -p app/qc
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -in "$RUNNER_TEMP/$JOB.bin" | tar -xz -C app
           rm -f "$RUNNER_TEMP/$JOB.bin"
+          if [ -f app/.scout/defines.json ]; then
+            echo "DEF=--dart-define-from-file=$PWD/app/.scout/defines.json" >> "$GITHUB_ENV"
+          else
+            echo "DEF=" >> "$GITHUB_ENV"
+          fi
           ls app >/dev/null
       - uses: actions/setup-java@v4
         with:
@@ -49,17 +60,112 @@ jobs:
           flutter-version: ${{ inputs.flutter }}
           channel: stable
           cache: true
+      - name: Export FLUTTER_ROOT and ~/flutter symlink
+        run: |
+          FLUTTER_ROOT="$(cd "$(dirname "$(which flutter)")/.." && pwd)"
+          echo "FLUTTER_ROOT=$FLUTTER_ROOT" >> "$GITHUB_ENV"
+          ln -sfn "$FLUTTER_ROOT" "$HOME/flutter"
+      - name: Checks (pub get, analyze, unit tests)
+        if: contains(inputs.steps, 'checks')
+        working-directory: app
+        run: |
+          set +e
+          mkdir -p qc/checks
+          T0=$(date +%s)
+          flutter pub get > qc/checks/pub.log 2>&1
+          PUB=$?
+          echo $PUB > qc/checks/pub_exit
+          if [ $PUB = 0 ]; then
+            flutter analyze --no-pub > qc/checks/analyze.log 2>&1
+            echo $? > qc/checks/analyze_exit
+            TC=$(find test -name '*_test.dart' 2>/dev/null | wc -l | tr -d ' ')
+            echo "$TC" > qc/checks/test_count
+            if [ "$TC" -gt 0 ]; then
+              timeout 1200 flutter test --no-pub -r expanded > qc/checks/test.log 2>&1
+              echo $? > qc/checks/test_exit
+            else
+              echo -1 > qc/checks/test_exit
+            fi
+          fi
+          echo $(( $(date +%s) - T0 )) > qc/checks/secs
+          echo "checks exit pub=$PUB in $(cat qc/checks/secs) s"
+      - name: Store screenshots (render + frame)
+        if: contains(inputs.steps, 'shots')
+        working-directory: app
+        run: |
+          set +e
+          mkdir -p qc/shots/raw qc/shots/framed
+          T0=$(date +%s)
+          flutter pub get > qc/shots/shots.log 2>&1
+          python3 -c "import PIL" 2>/dev/null || python3 -m pip install -q pillow >> qc/shots/shots.log 2>&1 || true
+          python3 - <<'PY' >> qc/shots/shots.log 2>&1
+          import os
+          from pathlib import Path
+          fl = os.environ["FLUTTER_ROOT"]
+          for p in ("tool/make_samples.py", "tool/frame_shots.py", "test/screenshots_test.dart"):
+              fp = Path(p)
+              if fp.is_file():
+                  t = fp.read_text(encoding="utf8", errors="replace")
+                  if "/home/wihoho/flutter" in t:
+                      fp.write_text(t.replace("/home/wihoho/flutter", fl), encoding="utf8")
+          PY
+          if [ -f tool/make_samples.py ]; then
+            if grep -q "sys.argv" tool/make_samples.py; then
+              mkdir -p qc/shots/samples
+              python3 tool/make_samples.py qc/shots/samples >> qc/shots/shots.log 2>&1 && export SHOTS_IN="$PWD/qc/shots/samples" || true
+            else
+              python3 tool/make_samples.py >> qc/shots/shots.log 2>&1 || true
+            fi
+          fi
+          if [ -f test/screenshots_test.dart ]; then
+            SHOTS_OUT="$PWD/qc/shots/raw" timeout 600 flutter test --no-pub test/screenshots_test.dart >> qc/shots/shots.log 2>&1
+            echo $? > qc/shots/test_exit
+          else
+            echo -1 > qc/shots/test_exit
+          fi
+          if [ -f tool/frame_shots.py ] && ls qc/shots/raw/*.png >/dev/null 2>&1; then
+            python3 tool/frame_shots.py qc/shots/raw qc/shots/framed >> qc/shots/shots.log 2>&1
+            echo $? > qc/shots/frame_exit
+          else
+            echo -1 > qc/shots/frame_exit
+          fi
+          echo $(( $(date +%s) - T0 )) > qc/shots/secs
+          RAW=$(ls qc/shots/raw/*.png 2>/dev/null | wc -l)
+          FRAMED=$(ls qc/shots/framed/*.png 2>/dev/null | wc -l)
+          echo "shots raw=$RAW framed=$FRAMED in $(cat qc/shots/secs) s"
+      - name: Unsigned release APK and AAB
+        if: contains(inputs.steps, 'release')
+        working-directory: app
+        run: |
+          set +e
+          mkdir -p qc/release
+          T0=$(date +%s)
+          ( flutter pub get && flutter build apk --release $DEF && flutter build appbundle --release $DEF ) > qc/release/build.log 2>&1
+          R=$?
+          echo $R > qc/release/exit_code
+          if [ -f build/app/outputs/flutter-apk/app-release.apk ]; then
+            cp build/app/outputs/flutter-apk/app-release.apk qc/release/app-release.apk
+            zip -d qc/release/app-release.apk "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" "META-INF/MANIFEST.MF" >/dev/null 2>&1 || true
+          fi
+          if [ -f build/app/outputs/bundle/release/app-release.aab ]; then
+            cp build/app/outputs/bundle/release/app-release.aab qc/release/app-release.aab
+            zip -d qc/release/app-release.aab "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" "META-INF/MANIFEST.MF" >/dev/null 2>&1 || true
+          fi
+          (cd android && ./gradlew --stop) >/dev/null 2>&1 || true
+          pkill -f KotlinCompileDaemon || true
+          echo $(( $(date +%s) - T0 )) > qc/release/secs
+          echo "release exit $R in $(cat qc/release/secs) s"
       - name: Enable KVM
+        if: contains(inputs.steps, 'flows') || contains(inputs.steps, 'walk')
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Build the flow-test APK
+        if: contains(inputs.steps, 'flows')
         working-directory: app
         run: |
           mkdir -p qc/flows/shots qc/flows/outputs
-          DEF=""
-          if [ -f .scout/defines.json ]; then DEF="--dart-define-from-file=$PWD/.scout/defines.json"; fi
           set +e
           ( flutter pub get && flutter build apk --debug --target=integration_test/flows_test.dart $DEF ) > qc/flows/build.log 2>&1
           echo $? > qc/flows/build_exit
@@ -70,35 +176,202 @@ jobs:
           pkill -f KotlinCompileDaemon || true
           free -m | sed -n 2,3p
           grep -oE 'applicationId\s*=?\s*"[A-Za-z0-9_.]+"' android/app/build.gradle* | head -1 | grep -oE '"[^"]+"' | tr -d '"' > "$RUNNER_TEMP/pkg"
-          cat > "$RUNNER_TEMP/qc.sh" <<'EOF'
+      - name: Prepare emulator runner scripts
+        if: contains(inputs.steps, 'flows') || contains(inputs.steps, 'walk')
+        run: |
+          cat > "$RUNNER_TEMP/walk.py" <<'PY'
+          import json, os, re, shutil, struct, subprocess, sys, time
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path(".scout").resolve()))
+          import robo
+
+          SERIAL = "emulator-5554"
+          ADB = shutil.which("adb") or "adb"
+          OUT = Path("qc/walk")
+          OUT.mkdir(parents=True, exist_ok=True)
+          META = json.loads(Path(".scout/walk_meta.json").read_text())
+          PKG = META["package"]
+          PERMS = META.get("permissions") or []
+          MONKEY_EVENTS = int(META.get("monkey_events") or 800)
+          APK = Path(".scout/release.apk")
+
+          def adb(*args, timeout=120):
+              try:
+                  r = subprocess.run([ADB, "-s", SERIAL, *args], capture_output=True, text=True, timeout=timeout)
+                  return r.returncode, (r.stdout or "") + (r.stderr or "")
+              except subprocess.TimeoutExpired:
+                  return 124, f"timed out after {timeout}s"
+
+          def png_size(path):
+              try:
+                  head = Path(path).read_bytes()[:24]
+                  if head[:8] != b"\x89PNG\r\n\x1a\n":
+                      return None
+                  return struct.unpack(">II", head[16:24])
+              except OSError:
+                  return None
+
+          def screenshot(name):
+              f = OUT / f"{name}.png"
+              f.unlink(missing_ok=True)
+              try:
+                  r = subprocess.run([ADB, "-s", SERIAL, "exec-out", "screencap", "-p"], capture_output=True, timeout=30)
+                  if r.stdout[:8] == b"\x89PNG\r\n\x1a\n":
+                      f.write_bytes(r.stdout)
+              except (subprocess.TimeoutExpired, OSError):
+                  pass
+              return png_size(f) is not None
+
+          def wait_pm(seconds=90):
+              deadline = time.time() + seconds
+              while time.time() < deadline:
+                  if "package:" in adb("shell", "pm", "path", "android", timeout=15)[1]:
+                      return True
+                  time.sleep(3)
+              return False
+
+          checks, shots = [], []
+          t0 = time.time()
+          try:
+              wait_pm()
+              adb("uninstall", PKG, timeout=60)
+              out = ""
+              for _ in range(3):
+                  _, out = adb("install", "-r", str(APK), timeout=300)
+                  if "Success" in out or re.search(r"INSTALL_(FAILED|PARSE)_\w+", out):
+                      break
+                  time.sleep(10)
+                  wait_pm()
+              if "Success" not in out:
+                  app_err = re.search(r"INSTALL_(FAILED|PARSE)_\w+", out)
+                  checks.append({
+                      "id": "install", "name": "Installs on a phone",
+                      "status": "fail" if app_err else "warn",
+                      "detail": ((f"Android rejected the APK: {app_err.group(0)}\n" if app_err else
+                                  "Could not install on the test emulator (test machine problem, not the app):\n") + out[-600:])[:1200],
+                  })
+              else:
+                  checks.append({"id": "install", "name": "Installs on a phone", "status": "pass",
+                                 "detail": "Fresh install on a GitHub Actions Android 15 emulator"})
+                  adb("logcat", "-c")
+                  adb("shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1", timeout=60)
+                  pid = ""
+                  for _ in range(15):
+                      time.sleep(2)
+                      _, pid = adb("shell", "pidof", PKG, timeout=20)
+                      if pid.strip():
+                          time.sleep(8)
+                          _, pid = adb("shell", "pidof", PKG, timeout=20)
+                          break
+                  if screenshot("launch"):
+                      shots.append("launch.png")
+                  crash_log = adb("logcat", "-d", "-s", "AndroidRuntime:E", timeout=30)[1]
+                  if not pid.strip() or "FATAL EXCEPTION" in crash_log:
+                      checks.append({"id": "launch", "name": "Opens without crashing", "status": "fail",
+                                     "detail": ("The app is not running after launch (waited up to 30 s).\n" + crash_log[-1500:])[:1200]})
+                  else:
+                      checks.append({"id": "launch", "name": "Opens without crashing", "status": "pass",
+                                     "detail": "Running 10 s after launch (screenshot attached)"})
+                      adb("logcat", "-c")
+                      monkey = ["shell", "monkey", "-p", PKG, "--throttle", "150", "--pct-syskeys", "0",
+                                "--pct-appswitch", "0", "-s", "42", "-v", str(MONKEY_EVENTS)]
+                      _, mout = adb(*monkey, timeout=600)
+                      def ours(proc):
+                          return proc == PKG or proc.startswith(PKG + ":")
+                      def hits(text, tag):
+                          return [l.split(tag, 1)[1].split()[0] for l in text.splitlines() if tag in l and l.split(tag, 1)[1].split()]
+                      foreign = [p for p in hits(mout, "// CRASH: ") + hits(mout, "// NOT RESPONDING: ") if not ours(p)]
+                      if foreign and not any(ours(p) for p in hits(mout, "// CRASH: ") + hits(mout, "// NOT RESPONDING: ")):
+                          adb("logcat", "-c")
+                          _, mout = adb(*(monkey[:2] + ["--ignore-crashes", "--ignore-timeouts"] + monkey[2:]), timeout=600)
+                      crash_log = adb("logcat", "-d", "-s", "AndroidRuntime:E", "ActivityManager:E", "flutter:E", timeout=30)[1]
+                      crashed = any(ours(p) for p in hits(mout, "// CRASH: ")) or ("FATAL EXCEPTION" in crash_log and PKG in crash_log)
+                      anr = any(ours(p) for p in hits(mout, "// NOT RESPONDING: ")) or f"ANR in {PKG}" in crash_log
+                      dart = [l for l in robo.scan_log(crash_log, PKG)[0] if "FATAL EXCEPTION" not in l and "ANR in" not in l]
+                      if screenshot("stress"):
+                          shots.append("stress.png")
+                      if dart and not (crashed or anr):
+                          checks.append({"id": "stress", "name": f"{MONKEY_EVENTS} random taps", "status": "fail",
+                                         "detail": ("Uncaught Dart errors during random tapping (the app kept running, the feature didn't):\n" + "\n".join(dart[:10]))[:1200]})
+                      elif crashed or anr:
+                          trace = "\n".join(l for l in (mout + "\n" + crash_log).splitlines()
+                                            if any(k in l for k in ("CRASH", "Exception", "NOT RESPONDING", "ANR", "at ")))[:2500]
+                          checks.append({"id": "stress", "name": f"{MONKEY_EVENTS} random taps", "status": "fail",
+                                         "detail": (("Froze (ANR)" if anr else "Crashed") + " during random tapping (monkey seed 42):\n" + trace)[:1200]})
+                      else:
+                          checks.append({"id": "stress", "name": f"{MONKEY_EVENTS} random taps", "status": "pass",
+                                         "detail": "No crash or freeze (monkey seed 42)"})
+
+                      adb("shell", "pm", "clear", PKG, timeout=30)
+                      robo.grant_all(adb, PKG, PERMS)
+                      adb("logcat", "-c")
+                      result = robo.crawl(adb, screenshot, PKG)
+                      mshots, dead = robo.matrix(adb, screenshot, PKG)
+                      rlog = adb("logcat", "-d", "-s", "AndroidRuntime:E", "ActivityManager:E", "flutter:E", timeout=30)[1]
+                      fatal, noise = robo.scan_log(rlog, PKG)
+                      summary = (f"Walked the release build: {result['screens']} screens, {result['taps']} taps ({result['stopped']}); "
+                                 f"opened in {4 - len(dead)} of 4 display setups")
+                      if fatal or dead:
+                          detail = "\n".join(([f"Doesn't start in: {', '.join(dead)}"] if dead else []) + fatal[:12])
+                          checks.append({"id": "robo", "name": "Release build walk", "status": "fail", "detail": f"{summary}\n{detail}"[:1200]})
+                      elif result["screens"] < 2 or result["taps"] < 3:
+                          checks.append({"id": "robo", "name": "Release build walk", "status": "warn",
+                                         "detail": (f"{summary}\nThe crawler could barely move: controls without semantics "
+                                                    "labels are invisible to it and to screen readers")[:1200]})
+                      else:
+                          checks.append({"id": "robo", "name": "Release build walk", "status": "pass",
+                                         "detail": (summary + (f"\nNetwork errors logged: {noise[0][:200]}" if noise else ""))[:1200]})
+                      shots += result["shots"] + mshots
+          except Exception as e:
+              checks.append({"id": "device", "name": "Emulator test", "status": "warn",
+                             "detail": f"Could not run the cloud walk: {e}"[:1200]})
+          finally:
+              adb("uninstall", PKG, timeout=60)
+          secs = int(time.time() - t0)
+          (OUT / "result.json").write_text(json.dumps({"checks": checks, "shots": shots, "secs": secs}, indent=1))
+          print(f"walk done in {secs} s (shots={len(shots)})")
+          PY
+          cat > "$RUNNER_TEMP/emu.sh" <<'EOF'
           set -u
           cd app
-          PKG=$(cat "$RUNNER_TEMP/pkg")
           S=emulator-5554
-          [ "$(cat qc/flows/build_exit)" = 0 ] || { echo 1 > qc/flows/exit_code; echo 0 > qc/flows/secs; cp qc/flows/build.log qc/flows/drive.log; exit 0; }
           ( while sleep 15; do echo "[mem] $(free -m | awk 'NR==2{print "used "$3" / "$2" MB, available "$7}; NR==3{print "swap "$3" MB"}' | tr '\n' ' ')"; done ) &
           MON=$!
-          adb -s $S uninstall "$PKG" >/dev/null 2>&1 || true
-          adb -s $S shell 'rm -f /data/local/tmp/qc_flow_*.mp4; touch /data/local/tmp/qc_rec_on'
-          adb -s $S shell 'i=0; while [ -f /data/local/tmp/qc_rec_on ]; do screenrecord --bit-rate 3000000 --time-limit 170 /data/local/tmp/qc_flow_$i.mp4; i=$((i+1)); done' >/dev/null 2>&1 &
-          REC=$!
-          T0=$(date +%s)
-          QC_SHOTS="$PWD/qc/flows/shots" timeout 1500 flutter drive --driver=test_driver/integration_test.dart \
-            --target=integration_test/flows_test.dart -d $S --keep-app-running \
-            --use-application-binary=build/app/outputs/flutter-apk/app-debug.apk > qc/flows/drive.log 2>&1
-          echo $? > qc/flows/exit_code
-          echo $(( $(date +%s) - T0 )) > qc/flows/secs
-          echo "flows exit $(cat qc/flows/exit_code) in $(cat qc/flows/secs) s"
-          adb -s $S logcat -d -b crash > qc/flows/crash.log 2>&1 || true
-          adb -s $S shell rm -f /data/local/tmp/qc_rec_on; adb -s $S shell pkill -INT screenrecord || true
-          sleep 4; kill $REC $MON 2>/dev/null || true
-          for f in $(adb -s $S shell ls /data/local/tmp/ | tr -d '\r' | grep -E '^qc_flow_[0-9]+\.mp4$'); do adb -s $S pull /data/local/tmp/$f qc/flows/$f >/dev/null 2>&1; done
-          for f in $(adb -s $S shell run-as "$PKG" ls app_flutter/qc_outputs 2>/dev/null | tr -d '\r'); do
-            adb -s $S exec-out run-as "$PKG" cat "app_flutter/qc_outputs/$f" > "qc/flows/outputs/$f"
-          done
+          if echo ",$STEPS," | grep -q ",walk," && [ -f .scout/release.apk ]; then
+            python3 "$RUNNER_TEMP/walk.py" || true
+          fi
+          if echo ",$STEPS," | grep -q ",flows,"; then
+            PKG=$(cat "$RUNNER_TEMP/pkg")
+            mkdir -p qc/flows/shots qc/flows/outputs
+            if [ "$(cat qc/flows/build_exit 2>/dev/null || echo 1)" != 0 ]; then
+              echo 1 > qc/flows/exit_code; echo 0 > qc/flows/secs; cp qc/flows/build.log qc/flows/drive.log
+            else
+              adb -s $S uninstall "$PKG" >/dev/null 2>&1 || true
+              adb -s $S shell 'rm -f /data/local/tmp/qc_flow_*.mp4; touch /data/local/tmp/qc_rec_on'
+              adb -s $S shell 'i=0; while [ -f /data/local/tmp/qc_rec_on ]; do screenrecord --bit-rate 3000000 --time-limit 170 /data/local/tmp/qc_flow_$i.mp4; i=$((i+1)); done' >/dev/null 2>&1 &
+              REC=$!
+              T0=$(date +%s)
+              QC_SHOTS="$PWD/qc/flows/shots" timeout 1500 flutter drive --driver=test_driver/integration_test.dart \
+                --target=integration_test/flows_test.dart -d $S --keep-app-running \
+                --use-application-binary=build/app/outputs/flutter-apk/app-debug.apk > qc/flows/drive.log 2>&1
+              echo $? > qc/flows/exit_code
+              echo $(( $(date +%s) - T0 )) > qc/flows/secs
+              echo "flows exit $(cat qc/flows/exit_code) in $(cat qc/flows/secs) s"
+              adb -s $S logcat -d -b crash > qc/flows/crash.log 2>&1 || true
+              adb -s $S shell rm -f /data/local/tmp/qc_rec_on; adb -s $S shell pkill -INT screenrecord || true
+              sleep 4; kill $REC 2>/dev/null || true
+              for f in $(adb -s $S shell ls /data/local/tmp/ | tr -d '\r' | grep -E '^qc_flow_[0-9]+\.mp4$'); do adb -s $S pull /data/local/tmp/$f qc/flows/$f >/dev/null 2>&1; done
+              for f in $(adb -s $S shell run-as "$PKG" ls app_flutter/qc_outputs 2>/dev/null | tr -d '\r'); do
+                adb -s $S exec-out run-as "$PKG" cat "app_flutter/qc_outputs/$f" > "qc/flows/outputs/$f"
+              done
+            fi
+          fi
+          kill $MON 2>/dev/null || true
           exit 0
           EOF
-      - name: Run the flows on an Android emulator
+      - name: Run on an Android emulator
+        if: contains(inputs.steps, 'flows') || contains(inputs.steps, 'walk')
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -108,13 +381,13 @@ jobs:
           ram-size: 2048M
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          script: bash "$RUNNER_TEMP/qc.sh"
+          script: bash "$RUNNER_TEMP/emu.sh"
       - name: Encrypt the results
         if: always()
         env:
           SCOUT_KEY: ${{ secrets.SCOUT_KEY }}
         run: |
-          mkdir -p out app/qc/flows
+          mkdir -p out app/qc
           tar -C app -cz qc | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -out out/result.bin
           rm -rf app
           ls -l out
