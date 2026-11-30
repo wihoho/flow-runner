@@ -14,9 +14,13 @@ on:
         description: Flutter version
         required: true
       steps:
-        description: comma list of checks,flows,walk,release,shots
+        description: comma list of checks,flows,walk,release,shots,spike
         required: false
         default: flows
+      api:
+        description: Android API level of the emulator
+        required: false
+        default: '35'
 permissions:
   contents: read
 concurrency:
@@ -24,9 +28,10 @@ concurrency:
 jobs:
   flows:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ contains(inputs.steps, 'spike') && 330 || 60 }}
     env:
       STEPS: ${{ inputs.steps }}
+      API: ${{ inputs.api || '35' }}
     steps:
       - name: Free disk space (the emulator image does not fit otherwise)
         run: |
@@ -155,8 +160,24 @@ jobs:
           pkill -f KotlinCompileDaemon || true
           echo $(( $(date +%s) - T0 )) > qc/release/secs
           echo "release exit $R in $(cat qc/release/secs) s"
+      - name: Spike APK and test media
+        if: contains(inputs.steps, 'spike')
+        working-directory: app
+        run: |
+          set +e
+          mkdir -p qc/spike
+          T0=$(date +%s)
+          ( flutter pub get && flutter build apk --release --split-per-abi --target-platform android-x64 $DEF ) > qc/spike/build.log 2>&1
+          echo $? > qc/spike/build_exit
+          (cd android && ./gradlew --stop) >/dev/null 2>&1 || true
+          pkill -f KotlinCompileDaemon || true
+          ( sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg python3-pil \
+            && bash spike/ci/make_clips.sh "$RUNNER_TEMP/media" ) > qc/spike/media.log 2>&1
+          echo $? > qc/spike/media_exit
+          python3 -c "import PIL" 2>/dev/null || python3 -m pip install -q --break-system-packages pillow >> qc/spike/media.log 2>&1 || true
+          echo "spike prep build=$(cat qc/spike/build_exit) media=$(cat qc/spike/media_exit) in $(( $(date +%s) - T0 )) s"
       - name: Enable KVM
-        if: contains(inputs.steps, 'flows') || contains(inputs.steps, 'walk')
+        if: contains(inputs.steps, 'flows') || contains(inputs.steps, 'walk') || contains(inputs.steps, 'spike')
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
@@ -177,7 +198,7 @@ jobs:
           free -m | sed -n 2,3p
           grep -oE 'applicationId\s*=?\s*"[A-Za-z0-9_.]+"' android/app/build.gradle* | head -1 | grep -oE '"[^"]+"' | tr -d '"' > "$RUNNER_TEMP/pkg"
       - name: Prepare emulator runner scripts
-        if: contains(inputs.steps, 'flows') || contains(inputs.steps, 'walk')
+        if: contains(inputs.steps, 'flows') || contains(inputs.steps, 'walk') || contains(inputs.steps, 'spike')
         run: |
           cat > "$RUNNER_TEMP/walk.py" <<'PY'
           import json, os, re, shutil, struct, subprocess, sys, time
@@ -348,18 +369,24 @@ jobs:
               echo 1 > qc/flows/exit_code; echo 0 > qc/flows/secs; cp qc/flows/build.log qc/flows/drive.log
             else
               adb -s $S uninstall "$PKG" >/dev/null 2>&1 || true
+              rm -f qc/flows/rec_segments.log qc/flows/timing.log
               adb -s $S shell 'rm -f /data/local/tmp/qc_flow_*.mp4; touch /data/local/tmp/qc_rec_on'
-              adb -s $S shell 'i=0; while [ -f /data/local/tmp/qc_rec_on ]; do screenrecord --bit-rate 3000000 --time-limit 170 /data/local/tmp/qc_flow_$i.mp4; i=$((i+1)); done' >/dev/null 2>&1 &
+              adb -s $S shell settings put system show_touches 1 >/dev/null 2>&1 || true
+              ( adb -s $S shell 'i=0; while [ -f /data/local/tmp/qc_rec_on ]; do echo SEG $i; screenrecord --bit-rate 3000000 --time-limit 170 /data/local/tmp/qc_flow_$i.mp4; i=$((i+1)); done' 2>/dev/null \
+                | while read -r tag idx; do [ "$tag" = "SEG" ] && echo "$idx $(date +%s.%3N)" >> qc/flows/rec_segments.log; done ) &
               REC=$!
               T0=$(date +%s)
               QC_SHOTS="$PWD/qc/flows/shots" timeout 1500 flutter drive --driver=test_driver/integration_test.dart \
                 --target=integration_test/flows_test.dart -d $S --keep-app-running \
-                --use-application-binary=build/app/outputs/flutter-apk/app-debug.apk > qc/flows/drive.log 2>&1
-              echo $? > qc/flows/exit_code
+                --use-application-binary=build/app/outputs/flutter-apk/app-debug.apk 2>&1 \
+                | tee qc/flows/drive.log \
+                | python3 -u -c 'import re,sys,time; [sys.stdout.write(f"@{time.time():.3f} {l}") or sys.stdout.flush() for l in sys.stdin if re.search(r"\d+:\d\d \+\d+", l)]' > qc/flows/timing.log
+              echo "${PIPESTATUS[0]}" > qc/flows/exit_code
               echo $(( $(date +%s) - T0 )) > qc/flows/secs
               echo "flows exit $(cat qc/flows/exit_code) in $(cat qc/flows/secs) s"
               adb -s $S logcat -d -b crash > qc/flows/crash.log 2>&1 || true
               adb -s $S shell rm -f /data/local/tmp/qc_rec_on; adb -s $S shell pkill -INT screenrecord || true
+              adb -s $S shell settings put system show_touches 0 >/dev/null 2>&1 || true
               sleep 4; kill $REC 2>/dev/null || true
               for f in $(adb -s $S shell ls /data/local/tmp/ | tr -d '\r' | grep -E '^qc_flow_[0-9]+\.mp4$'); do adb -s $S pull /data/local/tmp/$f qc/flows/$f >/dev/null 2>&1; done
               for f in $(adb -s $S shell run-as "$PKG" ls app_flutter/qc_outputs 2>/dev/null | tr -d '\r'); do
@@ -367,18 +394,34 @@ jobs:
               done
             fi
           fi
+          if echo ",$STEPS," | grep -q ",spike,"; then
+            D="qc/spike/api$API"
+            mkdir -p "$D"
+            LM=$(python3 -c 'import json; print(int(json.load(open(".scout/spike.json")).get("loop_min", 30)))' 2>/dev/null || echo 30)
+            T0=$(date +%s)
+            if [ "$(cat qc/spike/build_exit 2>/dev/null || echo 1)" = 0 ] && [ "$(cat qc/spike/media_exit 2>/dev/null || echo 1)" = 0 ]; then
+              timeout 16800 python3 spike/ci/run_spike.py --api "$API" --apk build/app/outputs/flutter-apk/app-x86_64-release.apk \
+                --clips "$RUNNER_TEMP/media" --loop-min "$LM" --out "$D" > "$D/run.log" 2>&1
+              echo $? > "$D/exit_code"
+            else
+              echo 1 > "$D/exit_code"
+            fi
+            echo $(( $(date +%s) - T0 )) > "$D/secs"
+            echo "spike exit $(cat "$D/exit_code") in $(cat "$D/secs") s"
+          fi
           kill $MON 2>/dev/null || true
           exit 0
           EOF
       - name: Run on an Android emulator
-        if: contains(inputs.steps, 'flows') || contains(inputs.steps, 'walk')
+        if: contains(inputs.steps, 'flows') || contains(inputs.steps, 'walk') || contains(inputs.steps, 'spike')
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 35
+          api-level: ${{ inputs.api || 35 }}
           target: google_apis
           arch: x86_64
           profile: pixel_6
-          ram-size: 2048M
+          ram-size: ${{ contains(inputs.steps, 'spike') && '4096M' || '2048M' }}
+          disk-size: ${{ contains(inputs.steps, 'spike') && '8000M' || '' }}
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: bash "$RUNNER_TEMP/emu.sh"
