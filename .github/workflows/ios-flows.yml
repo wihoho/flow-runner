@@ -264,7 +264,7 @@ jobs:
             <key>uploadSymbols</key><true/>
           </dict></plist>
           EOF
-            flutter build ios --release --no-codesign $DEF
+            flutter build ios --release --no-codesign $DEF ${APPLE_BUILD:+--build-number $APPLE_BUILD}
             if [ -d ios/Runner.xcworkspace ]; then PROJ="-workspace ios/Runner.xcworkspace"; else PROJ="-project ios/Runner.xcodeproj"; fi
             xcodebuild $PROJ -scheme Runner -configuration Release -destination 'generic/platform=iOS' \
               -archivePath "$RUNNER_TEMP/Runner.xcarchive" archive
@@ -310,7 +310,8 @@ jobs:
           EOF
             # The Mac flows ran last and left Flutter's generated config pointing at the test entry file:
             # regenerate the release config for lib/main.dart before archiving.
-            flutter build macos --release --config-only $DEF || flutter build macos --release $DEF
+            BN="${APPLE_BUILD:+--build-number $APPLE_BUILD}"
+            flutter build macos --release --config-only $DEF $BN || flutter build macos --release $DEF $BN
             if [ -d macos/Runner.xcworkspace ]; then PROJ="-workspace macos/Runner.xcworkspace"; else PROJ="-project macos/Runner.xcodeproj"; fi
             xcodebuild $PROJ -scheme Runner -configuration Release -destination 'generic/platform=macOS' \
               -archivePath "$RUNNER_TEMP/Mac.xcarchive" archive
