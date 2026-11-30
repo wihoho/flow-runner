@@ -242,66 +242,37 @@ jobs:
         run: |
           set +e
           T0=$(date +%s)
-          KEYS="$PWD/.scout/apple-keys"
-          if [ ! -f "$KEYS/asc.json" ]; then
-            echo "missing asc.json" > qc/ios/signed_upload.log
-            echo 1 > qc/ios/signed_exit
-            exit 0
+          if [ ! -f .scout/apple-keys/asc.json ] || [ ! -f .scout/apple-keys/ios.provisionprofile ]; then
+            echo "missing asc.json or the App Store profile" > qc/ios/signed_upload.log; echo 1 > qc/ios/signed_exit; exit 0
           fi
-          eval "$(python3 -c '
-          import json, shlex
-          from pathlib import Path
-          c = json.loads(Path(".scout/apple-keys/asc.json").read_text())
-          p8 = Path(".scout/apple-keys") / Path(c["private_key_path"]).name
-          print("KEY_ID=" + shlex.quote(c["key_id"]))
-          print("ISSUER_ID=" + shlex.quote(c["issuer_id"]))
-          print("TEAM_ID=" + shlex.quote(c["team_id"]))
-          print("P8_PATH=" + shlex.quote(str(p8.resolve())))
-          p12 = Path(".scout/apple-keys") / Path(c.get("cert_path", "")).name if c.get("cert_path") else None
-          print("P12_PATH=" + shlex.quote(str(p12.resolve()) if p12 and p12.is_file() else ""))
-          print("P12_PASS=" + shlex.quote(c.get("cert_password", "")))
-          ')"
-          KC=""
-          if [ -n "$P12_PATH" ]; then
-            KC="$RUNNER_TEMP/scout-signing.keychain-db"
-            KC_PASS="scout-$RANDOM-$RANDOM"
-            security create-keychain -p "$KC_PASS" "$KC"
-            security set-keychain-settings -lut 21600 "$KC"
-            security unlock-keychain -p "$KC_PASS" "$KC"
-            security import "$P12_PATH" -k "$KC" -P "$P12_PASS" -T /usr/bin/codesign -T /usr/bin/xcodebuild
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC"
-            security list-keychains -d user -s "$KC" login.keychain-db
-          fi
-          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          (
+            set -e
+            source .scout/sign_setup.sh
+            trap sign_cleanup EXIT
+            install_profile .scout/apple-keys/ios.provisionprofile mobileprovision
+            python3 .scout/sign_patch.py ios ios/Runner.xcodeproj/project.pbxproj "$BID" "$IOS_PROFILE" "$TEAM_ID"
+            cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
+          <plist version="1.0"><dict>
             <key>method</key><string>app-store-connect</string>
             <key>destination</key><string>upload</string>
-            <key>signingStyle</key><string>automatic</string>
+            <key>signingStyle</key><string>manual</string>
             <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key><dict><key>${BID}</key><string>${IOS_PROFILE}</string></dict>
             <key>uploadSymbols</key><true/>
-          </dict>
-          </plist>
+          </dict></plist>
           EOF
-          (
             flutter build ios --release --no-codesign $DEF
-            WS=""
             if [ -d ios/Runner.xcworkspace ]; then PROJ="-workspace ios/Runner.xcworkspace"; else PROJ="-project ios/Runner.xcodeproj"; fi
             xcodebuild $PROJ -scheme Runner -configuration Release -destination 'generic/platform=iOS' \
-              -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
-              DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
-              -authenticationKeyPath "$P8_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" \
-              -allowProvisioningUpdates archive
+              -archivePath "$RUNNER_TEMP/Runner.xcarchive" archive
             xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
-              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
-              -authenticationKeyPath "$P8_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" \
-              -allowProvisioningUpdates
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" $AUTH
           ) > qc/ios/signed_upload.log 2>&1
           R=$?
-          [ -n "$KC" ] && security delete-keychain "$KC" >/dev/null 2>&1 || true
-          rm -rf "$KEYS" "$RUNNER_TEMP/Runner.xcarchive" "$RUNNER_TEMP/export" "$RUNNER_TEMP/ExportOptions.plist"
+          rm -rf .scout/apple-keys "$RUNNER_TEMP/Runner.xcarchive" "$RUNNER_TEMP/export" "$RUNNER_TEMP/ExportOptions.plist"
           echo $R > qc/ios/signed_exit; echo $(( $(date +%s) - T0 )) > qc/ios/signed_secs
           echo "signed exit $R in $(cat qc/ios/signed_secs) s"
       - name: Signed Mac App Store build + App Store Connect upload
@@ -310,47 +281,41 @@ jobs:
         run: |
           set +e
           T0=$(date +%s)
-          KEYS="$PWD/.scout/apple-keys"
-          if [ ! -f "$KEYS/asc.json" ]; then echo "missing asc.json" > qc/mac/signed_upload.log; echo 1 > qc/mac/signed_exit; exit 0; fi
+          if [ ! -f .scout/apple-keys/asc.json ] || [ ! -f .scout/apple-keys/mac.provisionprofile ]; then
+            echo "missing asc.json or the Mac App Store profile" > qc/mac/signed_upload.log; echo 1 > qc/mac/signed_exit; exit 0
+          fi
           # Only a Mac app that built, opened and passed its flows is signed and uploaded.
           if [ "$(cat qc/mac/build_exit 2>/dev/null)" != 0 ] || [ ! -f qc/mac/launch_ok ] || { [ -f qc/mac/flows_exit ] && [ "$(cat qc/mac/flows_exit)" != 0 ]; }; then
             echo "skipped: Mac test did not pass" > qc/mac/signed_upload.log; echo 1 > qc/mac/signed_exit; exit 0
           fi
-          eval "$(python3 -c '
-          import json, shlex
-          from pathlib import Path
-          c = json.loads(Path(".scout/apple-keys/asc.json").read_text())
-          p8 = Path(".scout/apple-keys") / Path(c["private_key_path"]).name
-          print("KEY_ID=" + shlex.quote(c["key_id"]))
-          print("ISSUER_ID=" + shlex.quote(c["issuer_id"]))
-          print("TEAM_ID=" + shlex.quote(c["team_id"]))
-          print("P8_PATH=" + shlex.quote(str(p8.resolve())))
-          ')"
-          cat > "$RUNNER_TEMP/MacExportOptions.plist" <<EOF
+          (
+            set -e
+            source .scout/sign_setup.sh
+            trap sign_cleanup EXIT
+            install_profile .scout/apple-keys/mac.provisionprofile provisionprofile
+            python3 .scout/sign_patch.py macos macos/Runner.xcodeproj/project.pbxproj "$BID" "$MAC_PROFILE" "$TEAM_ID"
+            cat > "$RUNNER_TEMP/MacExportOptions.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
+          <plist version="1.0"><dict>
             <key>method</key><string>app-store-connect</string>
             <key>destination</key><string>upload</string>
-            <key>signingStyle</key><string>automatic</string>
+            <key>signingStyle</key><string>manual</string>
             <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>installerSigningCertificate</key><string>Mac Installer Distribution</string>
+            <key>provisioningProfiles</key><dict><key>${BID}</key><string>${MAC_PROFILE}</string></dict>
             <key>uploadSymbols</key><true/>
-          </dict>
-          </plist>
+          </dict></plist>
           EOF
-          AUTH="-authenticationKeyPath $P8_PATH -authenticationKeyID $KEY_ID -authenticationKeyIssuerID $ISSUER_ID -allowProvisioningUpdates"
-          (
             if [ -d macos/Runner.xcworkspace ]; then PROJ="-workspace macos/Runner.xcworkspace"; else PROJ="-project macos/Runner.xcodeproj"; fi
             xcodebuild $PROJ -scheme Runner -configuration Release -destination 'generic/platform=macOS' \
-              -archivePath "$RUNNER_TEMP/Mac.xcarchive" \
-              DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY="Apple Development" \
-              $AUTH archive || exit 1
+              -archivePath "$RUNNER_TEMP/Mac.xcarchive" archive
             xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Mac.xcarchive" \
               -exportOptionsPlist "$RUNNER_TEMP/MacExportOptions.plist" -exportPath "$RUNNER_TEMP/macexport" $AUTH
           ) > qc/mac/signed_upload.log 2>&1
           R=$?
-          rm -rf "$KEYS" "$RUNNER_TEMP/Mac.xcarchive" "$RUNNER_TEMP/macexport" "$RUNNER_TEMP/MacExportOptions.plist"
+          rm -rf .scout/apple-keys "$RUNNER_TEMP/Mac.xcarchive" "$RUNNER_TEMP/macexport" "$RUNNER_TEMP/MacExportOptions.plist"
           echo $R > qc/mac/signed_exit; echo $(( $(date +%s) - T0 )) > qc/mac/signed_secs
           echo "mac signed exit $R in $(cat qc/mac/signed_secs) s"
       - name: Encrypt the results
