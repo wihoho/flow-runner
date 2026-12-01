@@ -18,13 +18,17 @@ on:
         description: comma list of checks,flows,shots,release,sign,mac,macsign
         required: false
         default: checks,flows,release
+      runner:
+        description: runner label (xcode-27 = iOS 27 SDK, required by App Store Connect from April 2027)
+        required: false
+        default: macos-latest
 permissions:
   contents: read
 concurrency:
   group: ${{ inputs.job }}
 jobs:
   ios:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 90
     env:
       STEPS: ${{ inputs.steps }}
