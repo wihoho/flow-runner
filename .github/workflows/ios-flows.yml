@@ -58,6 +58,10 @@ jobs:
       - name: Boot an iPhone simulator
         if: contains(inputs.steps, 'flows')
         run: |
+          if [ -f app/qc/ios/checks_exit ] && [ "$(cat app/qc/ios/checks_exit)" != 0 ]; then
+            echo "skipped simulator boot: checks failed"
+            exit 0
+          fi
           UDID=$(xcrun simctl list devices available -j | python3 -c "
           import json,sys
           d=json.load(sys.stdin)['devices']
@@ -95,6 +99,11 @@ jobs:
         working-directory: app
         run: |
           set +e
+          if [ -f qc/ios/checks_exit ] && [ "$(cat qc/ios/checks_exit)" != 0 ]; then
+            echo "checks_failed" > qc/flows/skipped_after_checks
+            echo "skipped: checks failed"
+            exit 0
+          fi
           if [ ! -f integration_test/flows_test.dart ]; then echo none > qc/flows/skipped; echo "no flows"; exit 0; fi
           BID=$(grep -E 'PRODUCT_BUNDLE_IDENTIFIER = [^;]+;' ios/Runner.xcodeproj/project.pbxproj | grep -v Tests | head -1 | sed -E 's/.*= ([^;]+);/\1/')
           python3 -c 'import time; print(time.time())' > qc/flows/rec_start
@@ -170,6 +179,11 @@ jobs:
         working-directory: app
         run: |
           set +e
+          if [ -f qc/ios/checks_exit ] && [ "$(cat qc/ios/checks_exit)" != 0 ]; then
+            echo "checks_failed" > qc/ios/release_skipped_after_checks
+            echo "skipped: checks failed"
+            exit 0
+          fi
           T0=$(date +%s)
           flutter build ipa --release --no-codesign $DEF > qc/ios/release_build.log 2>&1; R=$?
           A=build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
@@ -185,10 +199,19 @@ jobs:
         working-directory: app
         run: |
           set +e
+          if [ -f qc/ios/checks_exit ] && [ "$(cat qc/ios/checks_exit)" != 0 ]; then
+            echo "checks_failed" > qc/shots/skipped_after_checks
+            echo "skipped: checks failed"
+            exit 0
+          fi
           if [ ! -f test/screenshots_test.dart ] || [ ! -f .scout/ios_shots_patch.py ]; then echo none > qc/shots/skipped; echo "no screenshot test"; exit 0; fi
           export FLUTTER_ROOT="$(cd "$(dirname "$(which flutter)")/.." && pwd)"
           T0=$(date +%s)
-          flutter pub get > qc/shots/shots.log 2>&1
+          if [ ! -f .dart_tool/package_config.json ]; then
+            flutter pub get > qc/shots/shots.log 2>&1
+          else
+            : > qc/shots/shots.log
+          fi
           if [ -f tool/make_samples.py ]; then
             python3 -c "import PIL" 2>/dev/null || python3 -m pip install -q pillow >> qc/shots/shots.log 2>&1 || true
             python3 -c "from pathlib import Path; import os; p=Path('tool/make_samples.py').read_text(); p=p.replace('/home/wihoho/flutter', os.environ['FLUTTER_ROOT']).replace(\"os.path.expanduser('~/flutter')\", repr(os.environ['FLUTTER_ROOT'])); Path('qc/shots/make_samples.py').write_text(p)" >> qc/shots/shots.log 2>&1
@@ -232,12 +255,33 @@ jobs:
           echo "mac build exit $R, launch $( [ -f qc/mac/launch_ok ] && echo ok || echo FAILED )"
           # The app's own flows, as a desktop app (same tests as iPhone/Android).
           if [ $R = 0 ] && [ -f integration_test/flows_test.dart ]; then
+            cat > "$RUNNER_TEMP/mac_watch.py" <<'PY'
+          import os, subprocess, time
+          pos, buf, n = 0, "", 0
+          while True:
+              done = os.path.exists("qc/mac/flows_exit")
+              try:
+                  with open("qc/mac/flows.log", errors="replace") as f:
+                      f.seek(pos); chunk = f.read(); pos = f.tell()
+              except OSError:
+                  chunk = ""
+              *lines, buf = (buf + chunk).split("\n")
+              for line in lines:
+                  if "EXCEPTION CAUGHT BY FLUTTER TEST FRAMEWORK" in line and n < 5:
+                      n += 1
+                      subprocess.run(["screencapture", "-x", f"qc/mac/fail_{n}.png"], capture_output=True, timeout=30)
+              if done:
+                  break
+              time.sleep(0.4)
+          PY
+            python3 "$RUNNER_TEMP/mac_watch.py" &
+            MAC_WATCH=$!
             T1=$(date +%s)
             perl -e 'alarm shift; exec @ARGV' 2400 flutter test integration_test/flows_test.dart -d macos $DEF > qc/mac/flows.log 2>&1
             echo $? > qc/mac/flows_exit
             echo $(( $(date +%s) - T1 )) > qc/mac/flows_secs
-            screencapture -x qc/mac/flows_end.png >/dev/null 2>&1
-            echo "mac flows exit $(cat qc/mac/flows_exit) in $(cat qc/mac/flows_secs) s"
+            wait $MAC_WATCH 2>/dev/null
+            echo "mac flows exit $(cat qc/mac/flows_exit) in $(cat qc/mac/flows_secs) s (fail shots $(ls qc/mac/fail_*.png 2>/dev/null | wc -l))"
           fi
           echo $(( $(date +%s) - T0 )) > qc/mac/secs
       - name: Signed IPA + App Store Connect upload
@@ -245,6 +289,11 @@ jobs:
         working-directory: app
         run: |
           set +e
+          if [ -f qc/ios/checks_exit ] && [ "$(cat qc/ios/checks_exit)" != 0 ]; then
+            echo "checks_failed" > qc/ios/signed_skipped_after_checks
+            echo "skipped: checks failed"
+            exit 0
+          fi
           T0=$(date +%s)
           if [ ! -f .scout/apple-keys/asc.json ] || [ ! -f .scout/apple-keys/ios.provisionprofile ]; then
             echo "missing asc.json or the App Store profile" > qc/ios/signed_upload.log; echo 1 > qc/ios/signed_exit; exit 0
