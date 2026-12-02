@@ -21,14 +21,14 @@ on:
       runner:
         description: runner label (xcode-27 = iOS 27 SDK, required by App Store Connect from April 2027)
         required: false
-        default: macos-latest
+        default: xcode-27
 permissions:
   contents: read
 concurrency:
   group: ${{ inputs.job }}
 jobs:
   ios:
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 90
     env:
       STEPS: ${{ inputs.steps }}
@@ -272,6 +272,12 @@ jobs:
             if [ -d ios/Runner.xcworkspace ]; then PROJ="-workspace ios/Runner.xcworkspace"; else PROJ="-project ios/Runner.xcodeproj"; fi
             xcodebuild $PROJ -scheme Runner -configuration Release -destination 'generic/platform=iOS' \
               -archivePath "$RUNNER_TEMP/Runner.xcarchive" archive
+            # Never upload an old-SDK build (ITMS-90725: iOS 27 SDK required from April 2027; PlainPlan build 19).
+            SDK=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$RUNNER_TEMP"/Runner.xcarchive/Products/Applications/*.app/Info.plist)
+            echo "$SDK" > qc/ios/sdk; echo "archive SDK: $SDK"
+            if [ "$(echo "$SDK" | sed -E 's/[^0-9]*([0-9]+).*/\1/')" -lt 27 ] && [ "${{ inputs.runner }}" != macos-latest ]; then
+              echo "refusing upload: built with $SDK, App Store Connect needs the iOS 27 SDK (ITMS-90725)"; exit 1
+            fi
             xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
               -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" $AUTH
           ) > qc/ios/signed_upload.log 2>&1
@@ -319,6 +325,11 @@ jobs:
             if [ -d macos/Runner.xcworkspace ]; then PROJ="-workspace macos/Runner.xcworkspace"; else PROJ="-project macos/Runner.xcodeproj"; fi
             xcodebuild $PROJ -scheme Runner -configuration Release -destination 'generic/platform=macOS' \
               -archivePath "$RUNNER_TEMP/Mac.xcarchive" archive
+            SDK=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$RUNNER_TEMP"/Mac.xcarchive/Products/Applications/*.app/Contents/Info.plist)
+            echo "$SDK" > qc/mac/sdk; echo "archive SDK: $SDK"
+            if [ "$(echo "$SDK" | sed -E 's/[^0-9]*([0-9]+).*/\1/')" -lt 27 ] && [ "${{ inputs.runner }}" != macos-latest ]; then
+              echo "refusing upload: built with $SDK, App Store Connect needs the macOS 27 SDK"; exit 1
+            fi
             xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Mac.xcarchive" \
               -exportOptionsPlist "$RUNNER_TEMP/MacExportOptions.plist" -exportPath "$RUNNER_TEMP/macexport" $AUTH
           ) > qc/mac/signed_upload.log 2>&1
