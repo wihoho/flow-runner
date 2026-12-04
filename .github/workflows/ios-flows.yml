@@ -213,9 +213,15 @@ jobs:
             : > qc/shots/shots.log
           fi
           if [ -f tool/make_samples.py ]; then
-            python3 -c "import PIL" 2>/dev/null || python3 -m pip install -q pillow >> qc/shots/shots.log 2>&1 || true
+            # Pillow in a private venv: Homebrew/system Python refuses pip installs (PEP 668).
+            PY=python3
+            if ! python3 -c "import PIL" 2>/dev/null; then
+              python3 -m venv "$RUNNER_TEMP/shotsvenv" >> qc/shots/shots.log 2>&1 && "$RUNNER_TEMP/shotsvenv/bin/python" -m pip install -q pillow >> qc/shots/shots.log 2>&1 && PY="$RUNNER_TEMP/shotsvenv/bin/python"
+              [ "$PY" = python3 ] && { python3 -m pip install -q --user --break-system-packages pillow >> qc/shots/shots.log 2>&1 || brew install pillow >> qc/shots/shots.log 2>&1; }
+              "$PY" -c "import PIL; print('pillow', PIL.__version__)" >> qc/shots/shots.log 2>&1
+            fi
             python3 -c "from pathlib import Path; import os; p=Path('tool/make_samples.py').read_text(); p=p.replace('/home/wihoho/flutter', os.environ['FLUTTER_ROOT']).replace(\"os.path.expanduser('~/flutter')\", repr(os.environ['FLUTTER_ROOT'])); Path('qc/shots/make_samples.py').write_text(p)" >> qc/shots/shots.log 2>&1
-            python3 qc/shots/make_samples.py qc/shots/samples >> qc/shots/shots.log 2>&1 && export SHOTS_IN="$PWD/qc/shots/samples" || true
+            "$PY" qc/shots/make_samples.py qc/shots/samples >> qc/shots/shots.log 2>&1 && export SHOTS_IN="$PWD/qc/shots/samples" || true
           fi
           python3 .scout/ios_shots_patch.py . >> qc/shots/shots.log 2>&1 && \
             SHOTS_OUT="$PWD/qc/shots/raw" flutter test test/_ios_shots_test.dart >> qc/shots/shots.log 2>&1
