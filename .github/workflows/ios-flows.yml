@@ -161,6 +161,12 @@ jobs:
               sleep 15
             done ) &
           T0=$(date +%s)
+          # Nobody can tap the Photos system alert: grant it BEFORE the app launches (granting while it runs kills it).
+          for SVC in photos photos-add; do
+            xcrun simctl privacy "$UDID" grant "$SVC" "$BID" >> qc/flows/privacy.log 2>&1
+            echo "grant $SVC $BID exit $?" >> qc/flows/privacy.log
+          done
+          cat qc/flows/privacy.log
           QC_SHOTS="$PWD/qc/flows/shots" perl -e 'alarm shift; exec @ARGV' 2700 flutter drive --driver=test_driver/integration_test.dart \
             --target=integration_test/flows_test.dart -d "$UDID" --keep-app-running $DEF > qc/flows/drive.log 2>&1
           echo $? > qc/flows/exit_code
