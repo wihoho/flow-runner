@@ -161,8 +161,9 @@ jobs:
               sleep 15
             done ) &
           T0=$(date +%s)
-          # Nobody can tap the Photos system alert: grant it BEFORE the app launches (granting while it runs kills it).
-          for SVC in photos photos-add; do
+          # Nobody can tap the Photos / camera / microphone system alerts: grant them BEFORE the app launches
+          # (granting while it runs kills it). A service this Xcode's simctl does not know just logs a non-zero exit.
+          for SVC in photos photos-add camera microphone; do
             xcrun simctl privacy "$UDID" grant "$SVC" "$BID" >> qc/flows/privacy.log 2>&1
             echo "grant $SVC $BID exit $?" >> qc/flows/privacy.log
           done
