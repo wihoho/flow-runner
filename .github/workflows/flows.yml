@@ -21,6 +21,10 @@ on:
         description: Android API level of the emulator
         required: false
         default: '35'
+      ram:
+        description: emulator RAM, e.g. 8192M (blank = 2048M, spike 4096M)
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -420,7 +424,7 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_6
-          ram-size: ${{ contains(inputs.steps, 'spike') && '4096M' || '2048M' }}
+          ram-size: ${{ inputs.ram || (contains(inputs.steps, 'spike') && '4096M' || '2048M') }}
           disk-size: ${{ contains(inputs.steps, 'spike') && '8000M' || '' }}
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
