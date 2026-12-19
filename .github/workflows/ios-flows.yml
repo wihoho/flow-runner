@@ -310,6 +310,11 @@ jobs:
             echo "skipped: checks failed"
             exit 0
           fi
+          if [ -f qc/ios/flows_exit ] && [ "$(cat qc/ios/flows_exit)" != 0 ]; then
+            echo "flows_failed" > qc/ios/signed_skipped_after_flows
+            echo "skipped: simulator flows failed"
+            exit 0
+          fi
           T0=$(date +%s)
           if [ ! -f .scout/apple-keys/asc.json ] || [ ! -f .scout/apple-keys/ios.provisionprofile ]; then
             echo "missing asc.json or the App Store profile" > qc/ios/signed_upload.log; echo 1 > qc/ios/signed_exit; exit 0
