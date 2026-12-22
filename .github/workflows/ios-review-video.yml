@@ -65,12 +65,14 @@ jobs:
             xcodebuild build-for-testing -project ReviewDemo.xcodeproj -scheme ReviewDemo -destination "id=$UDID" -derivedDataPath dd > ../out/build_for_testing.log 2>&1; echo "build-for-testing exit $?"
             P=dd/Build/Products/Debug-iphonesimulator
             rm -rf "$P/Runner.app"; cp -R ../app/build/ios/iphonesimulator/Runner.app "$P/Runner.app"
+            python3 patch_xctestrun.py
           else
             xcodebuild build-for-testing -project ReviewDemo.xcodeproj -scheme ReviewDemo -sdk iphoneos -destination generic/platform=iOS -derivedDataPath dd > ../out/build_for_testing.log 2>&1; echo "build-for-testing exit $?"
             P=dd/Build/Products/Debug-iphoneos
             rm -rf "$P/Runner.app"; ditto -x -k ../Runner-unsigned.app.zip "$P/"
             codesign --force --deep -s - "$P/Runner.app" > ../out/codesign.log 2>&1
             codesign --force --deep -s - "$P/ReviewDemoUITests-Runner.app" >> ../out/codesign.log 2>&1; echo "codesign exit $?"
+            python3 patch_xctestrun.py
             (cd dd/Build/Products && zip -qr ../../../../out/ftl_tests.zip Debug-iphoneos *.xctestrun) ; echo "zip exit $?"
           fi
           ls dd/Build/Products > ../out/products.txt 2>&1
@@ -88,6 +90,8 @@ jobs:
           xcodebuild test-without-building -xctestrun "$XTR" -destination "id=$UDID" -resultBundlePath ../out/sim.xcresult > ../out/sim_test.log 2>&1; R=$?
           echo $R > ../out/sim_test_exit; echo "sim test exit $R"
           kill -INT $REC; sleep 4
+          xcrun xcresulttool export attachments --path ../out/sim.xcresult --output-path ../out/attachments > ../out/attachments.log 2>&1; echo "export exit $?"
+          ls -la ../out/attachments >> ../out/attachments.log 2>&1
           (cd ../out && zip -qr sim.xcresult.zip sim.xcresult && rm -rf sim.xcresult)
       - name: Encrypt the results
         if: always()
