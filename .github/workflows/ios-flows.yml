@@ -115,7 +115,7 @@ jobs:
           import json, os, re, subprocess, sys, time
           udid, t0 = sys.argv[1], float(open("qc/flows/rec_start").read())
           tl = {"rec_start": t0, "flows": [], "fails": []}
-          start = re.compile(r"^flutter: \d+:\d+ \+\d+(?: ~\d+)?(?: -\d+)?: (flow: .*?)\s*$")
+          start = re.compile(r"^flutter: \d+:\d+ \+\d+(?: ~\d+)?(?: -\d+)?: (?!\(|loading |All tests |Some tests )(.*?)\s*$")
           pos, buf, cur = 0, "", ""
           while True:
               done = os.path.exists("qc/flows/exit_code")
