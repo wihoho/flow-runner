@@ -1,0 +1,104 @@
+# iOS Scout review video (2026-12-22): builds an XCUITest package around an app's real release build so Firebase
+# Test Lab can run it on a physical iPhone and record the screen (App Review demo videos), or, with mode=sim,
+# runs the same test on a Simulator (debug build of the app) to develop the script. Input and results are
+# AES-encrypted like ios-flows; logs print no app name, code or output.
+name: ios-review-video
+run-name: ios-review-video ${{ inputs.job }}
+on:
+  workflow_dispatch:
+    inputs:
+      job: {description: job id, required: true}
+      flutter: {description: Flutter version, required: true}
+      mode: {description: "sim or device", required: true, default: sim}
+permissions:
+  contents: read
+concurrency:
+  group: ${{ inputs.job }}
+jobs:
+  video:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - name: Toolchain
+        run: |
+          ls -d /Applications/Xcode*.app | sed 's#.*/##' | tr '\n' ' '; echo
+          X=$(ls -d /Applications/Xcode_26.2*.app 2>/dev/null | head -1); [ -n "$X" ] && sudo xcode-select -s "$X"
+          xcodebuild -version | head -1
+          echo "OPENSSL=$( [ -x /opt/homebrew/opt/openssl@3/bin/openssl ] && echo /opt/homebrew/opt/openssl@3/bin/openssl || echo openssl )" >> "$GITHUB_ENV"
+          brew install xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Fetch and decrypt the job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCOUT_KEY: ${{ secrets.SCOUT_KEY }}
+          JOB: ${{ inputs.job }}
+        run: |
+          set -e
+          gh release download jobs -R "$GITHUB_REPOSITORY" -p "$JOB.bin" -D "$RUNNER_TEMP"
+          mkdir -p w
+          "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -in "$RUNNER_TEMP/$JOB.bin" | tar -xz -C w
+          rm -f "$RUNNER_TEMP/$JOB.bin"
+          mkdir -p w/out
+      - uses: subosito/flutter-action@v2
+        if: inputs.mode == 'sim'
+        with:
+          flutter-version: ${{ inputs.flutter }}
+          channel: stable
+          cache: true
+      - name: Build the app for the Simulator (debug)
+        if: inputs.mode == 'sim'
+        working-directory: w/app
+        run: |
+          set +e
+          DEF=""; [ -f .scout/defines.json ] && DEF="--dart-define-from-file=$PWD/.scout/defines.json"
+          flutter pub get > ../out/sim_build.log 2>&1
+          flutter build ios --simulator --debug $DEF >> ../out/sim_build.log 2>&1; echo "sim build exit $?"
+      - name: Build the UI test package
+        working-directory: w/proj
+        run: |
+          set +e
+          BID=$(cat ../bundle_id)
+          sed -i '' "s/__BUNDLE_ID__/$BID/g" project.yml
+          xcodegen generate > ../out/xcodegen.log 2>&1; echo "xcodegen exit $?"
+          if [ "${{ inputs.mode }}" = sim ]; then
+            UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys;d=json.load(sys.stdin)['devices'];print(next(x['udid'] for k,v in d.items() if 'iOS' in k for x in v if 'iPhone 16 Pro' in x['name'] or 'iPhone 17 Pro' in x['name'] or 'iPhone' in x['name']))")
+            echo "$UDID" > ../udid
+            xcodebuild build-for-testing -project ReviewDemo.xcodeproj -scheme ReviewDemo -destination "id=$UDID" -derivedDataPath dd > ../out/build_for_testing.log 2>&1; echo "build-for-testing exit $?"
+            P=dd/Build/Products/Debug-iphonesimulator
+            rm -rf "$P/Runner.app"; cp -R ../app/build/ios/iphonesimulator/Runner.app "$P/Runner.app"
+          else
+            xcodebuild build-for-testing -project ReviewDemo.xcodeproj -scheme ReviewDemo -sdk iphoneos -destination generic/platform=iOS -derivedDataPath dd > ../out/build_for_testing.log 2>&1; echo "build-for-testing exit $?"
+            P=dd/Build/Products/Debug-iphoneos
+            rm -rf "$P/Runner.app"; ditto -x -k ../Runner-unsigned.app.zip "$P/"
+            codesign --force --deep -s - "$P/Runner.app" > ../out/codesign.log 2>&1
+            codesign --force --deep -s - "$P/ReviewDemoUITests-Runner.app" >> ../out/codesign.log 2>&1; echo "codesign exit $?"
+            (cd dd/Build/Products && zip -qr ../../../../out/ftl_tests.zip Debug-iphoneos *.xctestrun) ; echo "zip exit $?"
+          fi
+          ls dd/Build/Products > ../out/products.txt 2>&1
+      - name: Run on the Simulator and record
+        if: inputs.mode == 'sim'
+        working-directory: w/proj
+        run: |
+          set +e
+          UDID=$(cat ../udid)
+          xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b > /dev/null 2>&1
+          xcrun simctl io "$UDID" recordVideo --codec=h264 ../out/sim_demo.mp4 > /dev/null 2>&1 &
+          REC=$!
+          sleep 2
+          XTR=$(ls dd/Build/Products/*.xctestrun | head -1)
+          xcodebuild test-without-building -xctestrun "$XTR" -destination "id=$UDID" -resultBundlePath ../out/sim.xcresult > ../out/sim_test.log 2>&1; R=$?
+          echo $R > ../out/sim_test_exit; echo "sim test exit $R"
+          kill -INT $REC; sleep 4
+          (cd ../out && zip -qr sim.xcresult.zip sim.xcresult && rm -rf sim.xcresult)
+      - name: Encrypt the results
+        if: always()
+        env:
+          SCOUT_KEY: ${{ secrets.SCOUT_KEY }}
+        run: |
+          tar -cz -C w/out . | "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -out result.bin
+          ls -la result.bin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: result.bin
+          retention-days: 3
