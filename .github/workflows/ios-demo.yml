@@ -51,6 +51,10 @@ jobs:
           xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b >/dev/null
           xcrun simctl ui "$UDID" appearance light
+          # Apple's one-time "slide your finger to type" tip covers the keyboard in every first recording (12-24, PlainNotes)
+          for K in DidShowContinuousPathIntroduction KeyboardDidShowProductivityTutorial KeyboardDidShowInternationalInfoIntroduction; do
+            xcrun simctl spawn "$UDID" defaults write com.apple.keyboard.preferences "$K" -bool true || true
+          done
           xcrun simctl status_bar "$UDID" override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 \
             --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100
           echo booted
