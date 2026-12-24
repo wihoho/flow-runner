@@ -1,0 +1,122 @@
+# iOS Scout demo recordings (2026-12-24): runs an app's integration_test/demo_test.dart (the human-paced story made for
+# the PlainApp videos, see Play Scout promo/DEMO.md) on an iPhone Simulator and records the screen, one file for all
+# stories plus a timeline to split them. Input and results are AES-encrypted like ios-flows; logs print no app name,
+# code or output. Written by iOS Scout (ios-scout/demo_video.py setup); edits here are overwritten.
+name: ios-demo
+run-name: ios-demo ${{ inputs.job }}
+on:
+  workflow_dispatch:
+    inputs:
+      job: {description: job id, required: true}
+      flutter: {description: Flutter version, required: true}
+permissions:
+  contents: read
+concurrency:
+  group: ${{ inputs.job }}
+jobs:
+  demo:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Toolchain
+        run: |
+          sw_vers -productVersion; xcodebuild -version | head -1
+          echo "OPENSSL=$( [ -x /opt/homebrew/opt/openssl@3/bin/openssl ] && echo /opt/homebrew/opt/openssl@3/bin/openssl || echo openssl )" >> "$GITHUB_ENV"
+      - name: Fetch and decrypt the job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCOUT_KEY: ${{ secrets.SCOUT_KEY }}
+          JOB: ${{ inputs.job }}
+        run: |
+          set -e
+          gh release download jobs -R "$GITHUB_REPOSITORY" -p "$JOB.bin" -D "$RUNNER_TEMP"
+          mkdir -p app
+          "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -in "$RUNNER_TEMP/$JOB.bin" | tar -xz -C app
+          mkdir -p app/qc/demo/shots
+          if [ -f app/.scout/defines.json ]; then echo "DEF=--dart-define-from-file=$PWD/app/.scout/defines.json" >> "$GITHUB_ENV"; else echo "DEF=" >> "$GITHUB_ENV"; fi
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ inputs.flutter }}
+          channel: stable
+          cache: true
+      - name: Boot an iPhone simulator
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)['devices']
+          c=[(k,x) for k,v in d.items() if 'iOS' in k for x in v if x['name'].startswith('iPhone') and 'Pro' in x['name'] and 'Max' not in x['name']]
+          c=c or [(k,x) for k,v in d.items() if 'iOS' in k for x in v if x['name'].startswith('iPhone')]
+          c.sort(key=lambda t:t[0]); print(c[-1][1]['udid'])")
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b >/dev/null
+          xcrun simctl ui "$UDID" appearance light
+          xcrun simctl status_bar "$UDID" override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 \
+            --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100
+          echo booted
+      - name: Record the demo
+        working-directory: app
+        run: |
+          set +e
+          BID=$(grep -E 'PRODUCT_BUNDLE_IDENTIFIER = [^;]+;' ios/Runner.xcodeproj/project.pbxproj | grep -v Tests | head -1 | sed -E 's/.*= ([^;]+);/\1/')
+          flutter pub get > qc/demo/pub.log 2>&1
+          for SVC in photos photos-add camera microphone; do
+            xcrun simctl privacy "$UDID" grant "$SVC" "$BID" >> qc/demo/privacy.log 2>&1
+          done
+          python3 -c 'import time; print(time.time())' > qc/demo/rec_start
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force qc/demo/raw.mp4 >/dev/null 2>&1 &
+          REC=$!
+          # Notes when each story starts and ends, to split the recording.
+          cat > "$RUNNER_TEMP/watch.py" <<'PY'
+          import json, os, re, time
+          t0 = float(open("qc/demo/rec_start").read())
+          tl = {"rec_start": t0, "stories": [], "end": None}
+          start = re.compile(r"^flutter: \d+:\d+ \+\d+(?: ~\d+)?(?: -\d+)?: (?!\(|loading |All tests |Some tests )(.*?)\s*$")
+          over = re.compile(r"^flutter: .*(All tests passed|Some tests failed|\(tearDownAll\))")
+          pos, buf, cur = 0, "", ""
+          while True:
+              done = os.path.exists("qc/demo/exit_code")
+              try:
+                  with open("qc/demo/drive.log", errors="replace") as f:
+                      f.seek(pos); chunk = f.read(); pos = f.tell()
+              except OSError:
+                  chunk = ""
+              *lines, buf = (buf + chunk).split("\n")
+              for line in lines:
+                  now = time.time() - t0
+                  m = start.match(line)
+                  if m and not m.group(1).endswith("[E]") and m.group(1) != cur:
+                      cur = m.group(1)
+                      tl["stories"].append({"name": cur, "at": now})
+                  elif over.match(line) and tl["end"] is None:
+                      tl["end"] = now
+              json.dump(tl, open("qc/demo/timeline.json", "w"))
+              if done:
+                  break
+              time.sleep(0.2)
+          PY
+          python3 "$RUNNER_TEMP/watch.py" &
+          WATCH=$!
+          QC_SHOTS="$PWD/qc/demo/shots" perl -e 'alarm shift; exec @ARGV' 2400 flutter drive --driver=test_driver/integration_test.dart \
+            --target=integration_test/demo_test.dart -d "$UDID" --keep-app-running $DEF > qc/demo/drive.log 2>&1
+          echo $? > qc/demo/exit_code
+          echo "demo exit $(cat qc/demo/exit_code)"
+          wait $WATCH 2>/dev/null
+          kill -INT $REC 2>/dev/null; wait $REC 2>/dev/null; sleep 2
+          xcrun simctl io "$UDID" screenshot qc/demo/last_screen.png >/dev/null 2>&1
+          echo "shots $(ls qc/demo/shots | wc -l)"
+          exit 0
+      - name: Encrypt the results
+        if: always()
+        env:
+          SCOUT_KEY: ${{ secrets.SCOUT_KEY }}
+        run: |
+          mkdir -p out app/qc
+          tar -C app -cz qc | "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -out out/result.bin
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: out/result.bin
+          retention-days: 3
