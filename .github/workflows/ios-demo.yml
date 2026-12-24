@@ -54,6 +54,11 @@ jobs:
           xcrun simctl status_bar "$UDID" override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 \
             --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100
           echo booted
+      - name: Hide the test framework's tap markers
+        run: |
+          F="$(cd "$(dirname "$(which flutter)")/.." && pwd)/packages/flutter_test/lib/src/binding.dart"
+          sed -i '' 's/canvas\.drawPath(path\.shift(record\.position), paint);//' "$F"
+          grep -c 'path.shift(record.position)' "$F" || echo "markers off"
       - name: Record the demo
         working-directory: app
         run: |
