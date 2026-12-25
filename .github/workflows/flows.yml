@@ -220,6 +220,10 @@ jobs:
           PERMS = META.get("permissions") or []
           MONKEY_EVENTS = int(META.get("monkey_events") or 800)
           APK = Path(".scout/release.apk")
+          # optional: the app's own steps with one real input (run on 3-button navigation, photos judged by the gate)
+          REAL = (META.get("real") or []) if hasattr(robo, "real_pass") else []
+          REAL_ONLY = bool(META.get("real_only")) and bool(REAL)
+          real = None
 
           def adb(*args, timeout=120):
               try:
@@ -298,63 +302,67 @@ jobs:
                   else:
                       checks.append({"id": "launch", "name": "Opens without crashing", "status": "pass",
                                      "detail": "Running 10 s after launch (screenshot attached)"})
-                      adb("logcat", "-c")
-                      monkey = ["shell", "monkey", "-p", PKG, "--throttle", "150", "--pct-syskeys", "0",
-                                "--pct-appswitch", "0", "-s", "42", "-v", str(MONKEY_EVENTS)]
-                      _, mout = adb(*monkey, timeout=600)
-                      def ours(proc):
-                          return proc == PKG or proc.startswith(PKG + ":")
-                      def hits(text, tag):
-                          return [l.split(tag, 1)[1].split()[0] for l in text.splitlines() if tag in l and l.split(tag, 1)[1].split()]
-                      foreign = [p for p in hits(mout, "// CRASH: ") + hits(mout, "// NOT RESPONDING: ") if not ours(p)]
-                      if foreign and not any(ours(p) for p in hits(mout, "// CRASH: ") + hits(mout, "// NOT RESPONDING: ")):
+                      if not REAL_ONLY:
                           adb("logcat", "-c")
-                          _, mout = adb(*(monkey[:2] + ["--ignore-crashes", "--ignore-timeouts"] + monkey[2:]), timeout=600)
-                      crash_log = adb("logcat", "-d", "-s", "AndroidRuntime:E", "ActivityManager:E", "flutter:E", timeout=30)[1]
-                      crashed = any(ours(p) for p in hits(mout, "// CRASH: ")) or ("FATAL EXCEPTION" in crash_log and PKG in crash_log)
-                      anr = any(ours(p) for p in hits(mout, "// NOT RESPONDING: ")) or f"ANR in {PKG}" in crash_log
-                      dart = [l for l in robo.scan_log(crash_log, PKG)[0] if "FATAL EXCEPTION" not in l and "ANR in" not in l]
-                      if screenshot("stress"):
-                          shots.append("stress.png")
-                      if dart and not (crashed or anr):
-                          checks.append({"id": "stress", "name": f"{MONKEY_EVENTS} random taps", "status": "fail",
-                                         "detail": ("Uncaught Dart errors during random tapping (the app kept running, the feature didn't):\n" + "\n".join(dart[:10]))[:1200]})
-                      elif crashed or anr:
-                          trace = "\n".join(l for l in (mout + "\n" + crash_log).splitlines()
-                                            if any(k in l for k in ("CRASH", "Exception", "NOT RESPONDING", "ANR", "at ")))[:2500]
-                          checks.append({"id": "stress", "name": f"{MONKEY_EVENTS} random taps", "status": "fail",
-                                         "detail": (("Froze (ANR)" if anr else "Crashed") + " during random tapping (monkey seed 42):\n" + trace)[:1200]})
-                      else:
-                          checks.append({"id": "stress", "name": f"{MONKEY_EVENTS} random taps", "status": "pass",
-                                         "detail": "No crash or freeze (monkey seed 42)"})
+                          monkey = ["shell", "monkey", "-p", PKG, "--throttle", "150", "--pct-syskeys", "0",
+                                    "--pct-appswitch", "0", "-s", "42", "-v", str(MONKEY_EVENTS)]
+                          _, mout = adb(*monkey, timeout=600)
+                          def ours(proc):
+                              return proc == PKG or proc.startswith(PKG + ":")
+                          def hits(text, tag):
+                              return [l.split(tag, 1)[1].split()[0] for l in text.splitlines() if tag in l and l.split(tag, 1)[1].split()]
+                          foreign = [p for p in hits(mout, "// CRASH: ") + hits(mout, "// NOT RESPONDING: ") if not ours(p)]
+                          if foreign and not any(ours(p) for p in hits(mout, "// CRASH: ") + hits(mout, "// NOT RESPONDING: ")):
+                              adb("logcat", "-c")
+                              _, mout = adb(*(monkey[:2] + ["--ignore-crashes", "--ignore-timeouts"] + monkey[2:]), timeout=600)
+                          crash_log = adb("logcat", "-d", "-s", "AndroidRuntime:E", "ActivityManager:E", "flutter:E", timeout=30)[1]
+                          crashed = any(ours(p) for p in hits(mout, "// CRASH: ")) or ("FATAL EXCEPTION" in crash_log and PKG in crash_log)
+                          anr = any(ours(p) for p in hits(mout, "// NOT RESPONDING: ")) or f"ANR in {PKG}" in crash_log
+                          dart = [l for l in robo.scan_log(crash_log, PKG)[0] if "FATAL EXCEPTION" not in l and "ANR in" not in l]
+                          if screenshot("stress"):
+                              shots.append("stress.png")
+                          if dart and not (crashed or anr):
+                              checks.append({"id": "stress", "name": f"{MONKEY_EVENTS} random taps", "status": "fail",
+                                             "detail": ("Uncaught Dart errors during random tapping (the app kept running, the feature didn't):\n" + "\n".join(dart[:10]))[:1200]})
+                          elif crashed or anr:
+                              trace = "\n".join(l for l in (mout + "\n" + crash_log).splitlines()
+                                                if any(k in l for k in ("CRASH", "Exception", "NOT RESPONDING", "ANR", "at ")))[:2500]
+                              checks.append({"id": "stress", "name": f"{MONKEY_EVENTS} random taps", "status": "fail",
+                                             "detail": (("Froze (ANR)" if anr else "Crashed") + " during random tapping (monkey seed 42):\n" + trace)[:1200]})
+                          else:
+                              checks.append({"id": "stress", "name": f"{MONKEY_EVENTS} random taps", "status": "pass",
+                                             "detail": "No crash or freeze (monkey seed 42)"})
 
-                      adb("shell", "pm", "clear", PKG, timeout=30)
-                      robo.grant_all(adb, PKG, PERMS)
-                      adb("logcat", "-c")
-                      result = robo.crawl(adb, screenshot, PKG)
-                      mshots, dead = robo.matrix(adb, screenshot, PKG)
-                      rlog = adb("logcat", "-d", "-s", "AndroidRuntime:E", "ActivityManager:E", "flutter:E", timeout=30)[1]
-                      fatal, noise = robo.scan_log(rlog, PKG)
-                      summary = (f"Walked the release build: {result['screens']} screens, {result['taps']} taps ({result['stopped']}); "
-                                 f"opened in {4 - len(dead)} of 4 display setups")
-                      if fatal or dead:
-                          detail = "\n".join(([f"Doesn't start in: {', '.join(dead)}"] if dead else []) + fatal[:12])
-                          checks.append({"id": "robo", "name": "Release build walk", "status": "fail", "detail": f"{summary}\n{detail}"[:1200]})
-                      elif result["screens"] < 2 or result["taps"] < 3:
-                          checks.append({"id": "robo", "name": "Release build walk", "status": "warn",
-                                         "detail": (f"{summary}\nThe crawler could barely move: controls without semantics "
-                                                    "labels are invisible to it and to screen readers")[:1200]})
-                      else:
-                          checks.append({"id": "robo", "name": "Release build walk", "status": "pass",
-                                         "detail": (summary + (f"\nNetwork errors logged: {noise[0][:200]}" if noise else ""))[:1200]})
-                      shots += result["shots"] + mshots
+                          adb("shell", "pm", "clear", PKG, timeout=30)
+                          robo.grant_all(adb, PKG, PERMS)
+                          adb("logcat", "-c")
+                          result = robo.crawl(adb, screenshot, PKG)
+                          mshots, dead = robo.matrix(adb, screenshot, PKG)
+                          rlog = adb("logcat", "-d", "-s", "AndroidRuntime:E", "ActivityManager:E", "flutter:E", timeout=30)[1]
+                          fatal, noise = robo.scan_log(rlog, PKG)
+                          summary = (f"Walked the release build: {result['screens']} screens, {result['taps']} taps ({result['stopped']}); "
+                                     f"opened in {4 - len(dead)} of 4 display setups")
+                          if fatal or dead:
+                              detail = "\n".join(([f"Doesn't start in: {', '.join(dead)}"] if dead else []) + fatal[:12])
+                              checks.append({"id": "robo", "name": "Release build walk", "status": "fail", "detail": f"{summary}\n{detail}"[:1200]})
+                          elif result["screens"] < 2 or result["taps"] < 3:
+                              checks.append({"id": "robo", "name": "Release build walk", "status": "warn",
+                                             "detail": (f"{summary}\nThe crawler could barely move: controls without semantics "
+                                                        "labels are invisible to it and to screen readers")[:1200]})
+                          else:
+                              checks.append({"id": "robo", "name": "Release build walk", "status": "pass",
+                                             "detail": (summary + (f"\nNetwork errors logged: {noise[0][:200]}" if noise else ""))[:1200]})
+                          shots += result["shots"] + mshots
+                      if REAL:
+                          real = robo.real_pass(adb, screenshot, PKG, REAL, PERMS)
+                          shots += real.get("shots") or []
           except Exception as e:
               checks.append({"id": "device", "name": "Emulator test", "status": "warn",
                              "detail": f"Could not run the cloud walk: {e}"[:1200]})
           finally:
               adb("uninstall", PKG, timeout=60)
           secs = int(time.time() - t0)
-          (OUT / "result.json").write_text(json.dumps({"checks": checks, "shots": shots, "secs": secs}, indent=1))
+          (OUT / "result.json").write_text(json.dumps({"checks": checks, "shots": shots, "secs": secs, "real": real}, indent=1))
           print(f"walk done in {secs} s (shots={len(shots)})")
           PY
           cat > "$RUNNER_TEMP/emu.sh" <<'EOF'
