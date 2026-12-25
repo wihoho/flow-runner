@@ -105,7 +105,7 @@ jobs:
               TEST_TARGET=$(xcodebuild -list -json -project "$PROJ" 2>/dev/null | python3 -c "import json,sys; ts=json.load(sys.stdin)['project']['targets']; u=[t for t in ts if t.endswith('Tests') and not t.endswith('UITests')]; print(u[0] if u else '')")
               if [ -n "$TEST_TARGET" ]; then
                 xcodebuild test -project "$PROJ" -scheme "$SCHEME" -only-testing:"$TEST_TARGET" \
-                  -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+                  -destination 'platform=macOS' CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
                   > qc/mac/checks.log 2>&1; R=$?
               elif [ -f Package.swift ]; then
                 swift test > qc/mac/checks.log 2>&1; R=$?
