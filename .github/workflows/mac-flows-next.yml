@@ -192,20 +192,11 @@ jobs:
             if [ -z "$UI_TARGET" ]; then
               echo "The project has no UI test target" > qc/mac/flows.log; echo 1 > qc/mac/flows_exit; exit 0
             fi
-            # Build first, so the recording shows the app and not the compiler
             xcodebuild build-for-testing -project "$PROJ" -scheme "$SCHEME" -derivedDataPath build/TestData \
               -destination 'platform=macOS' CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO > qc/mac/flows_build.log 2>&1
             if [ $? != 0 ]; then
               cp qc/mac/flows_build.log qc/mac/flows.log; echo 1 > qc/mac/flows_exit; exit 0
             fi
-          fi
-          REC_PID=""
-          if echo ",$STEPS," | grep -q ",video,"; then
-            date +%s > qc/mac/demo_t0
-            # -v stops at the first key on stdin; the open pipe keeps it recording until we send one
-            mkfifo "$RUNNER_TEMP/rec"; exec 9<>"$RUNNER_TEMP/rec"
-            screencapture -v -x qc/mac/demo.mov <&9 > qc/mac/demo.log 2>&1 &
-            REC_PID=$!
           fi
           if [ "$STACK" = "flutter" ]; then
             if [ -f integration_test/flows_test.dart ]; then
@@ -215,16 +206,12 @@ jobs:
               echo "no flutter integration_test/flows_test.dart" > qc/mac/flows.log; R=1
             fi
           else
-            perl -e 'alarm shift; exec @ARGV' 1500 xcodebuild test-without-building -project "$PROJ" -scheme "$SCHEME" \
-              -only-testing:"$UI_TARGET" -derivedDataPath build/TestData -destination 'platform=macOS' \
+            RUN=$(python3 .scout/mac_xctestrun.py build/TestData/Build/Products 2> qc/mac/xctestrun.log)
+            perl -e 'alarm shift; exec @ARGV' 1500 xcodebuild test-without-building -xctestrun "$RUN" \
+              -only-testing:"$UI_TARGET" -destination 'platform=macOS' \
               -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/flows.xcresult" > qc/mac/flows.log 2>&1
             R=$?
             python3 .scout/mac_flow_export.py "$RUNNER_TEMP/flows.xcresult" qc/mac > qc/mac/flow_export.log 2>&1
-          fi
-          if [ -n "$REC_PID" ]; then
-            printf 'q\n' >&9
-            sleep 5; kill -0 $REC_PID 2>/dev/null && kill -INT $REC_PID
-            for i in $(seq 1 30); do kill -0 $REC_PID 2>/dev/null || break; sleep 1; done
           fi
           echo $R > qc/mac/flows_exit
           echo $(( $(date +%s) - T0 )) > qc/mac/flows_secs
