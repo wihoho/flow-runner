@@ -54,7 +54,13 @@ jobs:
           mkdir -p app
           "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -in "$RUNNER_TEMP/mac-$JOB.bin" | tar -xz -C app
           rm -f "$RUNNER_TEMP/mac-$JOB.bin"
-          mkdir -p app/qc/mac/fail app/qc/mac/matrix app/qc/mac/shots
+          mkdir -p app/qc/mac
+
+      - name: Make the screen large enough
+        working-directory: app
+        run: |
+          swift .scout/mac_display.swift > qc/mac/display.json 2> qc/mac/display.log || true
+          cat qc/mac/display.json
 
       - name: Setup Flutter (optional stack=flutter)
         if: inputs.stack == 'flutter'
@@ -69,7 +75,10 @@ jobs:
         working-directory: app
         run: |
           set +e
-          if [ -f project.yml ] && ! ls -d *.xcodeproj >/dev/null 2>&1; then
+          if [ ! -f project.yml ] && ! ls -d *.xcodeproj >/dev/null 2>&1; then
+            echo "neither project.yml nor an .xcodeproj" > qc/mac/xcodegen.log; echo 1 > qc/mac/xcodegen_exit
+          elif [ -f project.yml ]; then
+            rm -rf ./*.xcodeproj
             if ! command -v xcodegen >/dev/null 2>&1; then
               brew install -q xcodegen > qc/mac/xcodegen.log 2>&1
             fi
@@ -78,6 +87,10 @@ jobs:
           else
             echo 0 > qc/mac/xcodegen_exit
           fi
+          PROJ=$(ls -d *.xcodeproj 2>/dev/null | head -1)
+          xcodebuild -list -json -project "$PROJ" > "$RUNNER_TEMP/list.json" 2>/dev/null
+          pick() { python3 -c "import json,sys; p=json.load(open(sys.argv[1]))['project']; u=[t for t in p['targets'] if t.endswith('UITests')]; n=[t for t in p['targets'] if t.endswith('Tests') and t not in u]; print({'scheme':p['schemes'],'unit':n,'ui':u}[sys.argv[2]][0])" "$RUNNER_TEMP/list.json" "$1" 2>/dev/null; }
+          { echo "PROJ=$PROJ"; echo "SCHEME=$(pick scheme)"; echo "UNIT_TARGET=$(pick unit)"; echo "UI_TARGET=$(pick ui)"; } >> "$GITHUB_ENV"
           echo "xcodegen exit $(cat qc/mac/xcodegen_exit)"
 
       - name: Checks and unit tests
@@ -96,26 +109,12 @@ jobs:
               flutter test >> qc/mac/checks.log 2>&1; R=$?
             fi
           else
-            PROJ=$(ls -d *.xcodeproj 2>/dev/null | head -1)
-            if [ -n "$PROJ" ]; then
-              SCHEME=$(xcodebuild -list -json -project "$PROJ" 2>/dev/null | python3 -c "import json,sys; s=json.load(sys.stdin)['project']['schemes']; print(s[0] if s else '')")
-              echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
-              echo "PROJ=$PROJ" >> "$GITHUB_ENV"
-              # Run unit test target if present
-              TEST_TARGET=$(xcodebuild -list -json -project "$PROJ" 2>/dev/null | python3 -c "import json,sys; ts=json.load(sys.stdin)['project']['targets']; u=[t for t in ts if t.endswith('Tests') and not t.endswith('UITests')]; print(u[0] if u else '')")
-              if [ -n "$TEST_TARGET" ]; then
-                xcodebuild test -project "$PROJ" -scheme "$SCHEME" -only-testing:"$TEST_TARGET" \
-                  -destination 'platform=macOS' CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
-                  > qc/mac/checks.log 2>&1; R=$?
-              elif [ -f Package.swift ]; then
-                swift test > qc/mac/checks.log 2>&1; R=$?
-              else
-                echo "no unit test target" > qc/mac/checks.log; R=0
-              fi
-            elif [ -f Package.swift ]; then
-              swift test > qc/mac/checks.log 2>&1; R=$?
+            if [ -n "$UNIT_TARGET" ]; then
+              xcodebuild test -project "$PROJ" -scheme "$SCHEME" -only-testing:"$UNIT_TARGET" \
+                -derivedDataPath build/TestData -destination 'platform=macOS' CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
+                > qc/mac/checks.log 2>&1; R=$?
             else
-              echo "missing xcodeproj and Package.swift" > qc/mac/checks.log; R=1
+              echo "The project has no unit test target" > qc/mac/checks.log; R=1
             fi
           fi
           echo $R > qc/mac/checks_exit
@@ -132,10 +131,6 @@ jobs:
             flutter build macos --release > qc/mac/build.log 2>&1; R=$?
             APP=$(ls -d build/macos/Build/Products/Release/*.app 2>/dev/null | head -1)
           else
-            PROJ=$(ls -d *.xcodeproj 2>/dev/null | head -1)
-            SCHEME=${SCHEME:-$(xcodebuild -list -json -project "$PROJ" 2>/dev/null | python3 -c "import json,sys; s=json.load(sys.stdin)['project']['schemes']; print(s[0] if s else '')")}
-            echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
-            echo "PROJ=$PROJ" >> "$GITHUB_ENV"
             xcodebuild -project "$PROJ" -scheme "$SCHEME" -configuration Release \
               -derivedDataPath build/DerivedData -destination 'platform=macOS' \
               CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
@@ -145,6 +140,7 @@ jobs:
           if [ $R = 0 ] && [ -n "$APP" ] && [ -d "$APP" ]; then
             echo "BUILT_APP=$PWD/$APP" >> "$GITHUB_ENV"
             ditto -c -k --keepParent "$APP" qc/mac/app-unsigned.zip
+            rm -f ~/Library/Logs/DiagnosticReports/*.ips
             for k in CFBundleShortVersionString CFBundleVersion CFBundleIdentifier LSMinimumSystemVersion LSApplicationCategoryType CFBundleName; do
               /usr/libexec/PlistBuddy -c "Print :$k" "$APP/Contents/Info.plist" 2>/dev/null || echo "?"
             done > qc/mac/app_info
@@ -169,7 +165,7 @@ jobs:
           echo $(( $(date +%s) - T0 )) > qc/mac/build_secs
           echo "build exit $R launch=$( [ -f qc/mac/launch_ok ] && echo ok || echo fail )"
 
-      - name: 3 Window Sizes x Light/Dark Matrix, 16:10 Store Shots & HIG/A11y Audit
+      - name: 3 Window Sizes x Light/Dark Matrix, menus and VoiceOver labels
         if: contains(inputs.steps, 'matrix') || contains(inputs.steps, 'shots') || contains(inputs.steps, 'hig')
         working-directory: app
         run: |
@@ -180,7 +176,7 @@ jobs:
           fi
           python3 .scout/mac_matrix_capture.py "$BUILT_APP" qc/mac > qc/mac/matrix.log 2>&1
           echo $? > qc/mac/matrix_exit
-          echo "matrix shots=$(ls qc/mac/matrix_*.png 2>/dev/null | wc -l) store shots=$(ls qc/mac/storeshot_*.png 2>/dev/null | wc -l)"
+          echo "matrix shots=$(ls qc/mac/matrix_*.png 2>/dev/null | wc -l)"
 
       - name: UI Flows + Demo Video Recording
         if: contains(inputs.steps, 'flows')
@@ -192,36 +188,30 @@ jobs:
             exit 0
           fi
           T0=$(date +%s)
-          REC_PID=""
-          if echo ",$STEPS," | grep -q ",video,"; then
-            screencapture -v -V 90 -x qc/mac/demo.mov >/dev/null 2>&1 &
-            REC_PID=$!
+          if [ "$STACK" != "flutter" ]; then
+            if [ -z "$UI_TARGET" ]; then
+              echo "The project has no UI test target" > qc/mac/flows.log; echo 1 > qc/mac/flows_exit; exit 0
+            fi
+            xcodebuild build-for-testing -project "$PROJ" -scheme "$SCHEME" -derivedDataPath build/TestData \
+              -destination 'platform=macOS' CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO > qc/mac/flows_build.log 2>&1
+            if [ $? != 0 ]; then
+              cp qc/mac/flows_build.log qc/mac/flows.log; echo 1 > qc/mac/flows_exit; exit 0
+            fi
           fi
           if [ "$STACK" = "flutter" ]; then
             if [ -f integration_test/flows_test.dart ]; then
-              perl -e 'alarm shift; exec @ARGV' 1800 flutter test integration_test/flows_test.dart -d macos > qc/mac/flows.log 2>&1
+              perl -e 'alarm shift; exec @ARGV' 1500 flutter test integration_test/flows_test.dart -d macos > qc/mac/flows.log 2>&1
               R=$?
             else
-              echo "no flutter integration_test/flows_test.dart" > qc/mac/flows.log; R=0
+              echo "no flutter integration_test/flows_test.dart" > qc/mac/flows.log; R=1
             fi
           else
-            UI_TARGET=$(xcodebuild -list -json -project "$PROJ" 2>/dev/null | python3 -c "import json,sys; ts=json.load(sys.stdin)['project']['targets']; u=[t for t in ts if t.endswith('UITests')]; print(u[0] if u else '')")
-            if [ -n "$UI_TARGET" ]; then
-              perl -e 'alarm shift; exec @ARGV' 1800 xcodebuild test -project "$PROJ" -scheme "$SCHEME" \
-                -only-testing:"$UI_TARGET" -destination 'platform=macOS' \
-                CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
-                > qc/mac/flows.log 2>&1
-              R=$?
-            else
-              echo "no UITests target" > qc/mac/flows.log; R=0
-            fi
-          fi
-          if [ -n "$REC_PID" ]; then
-            kill -INT $REC_PID 2>/dev/null || true
-            sleep 3
-            if [ -f qc/mac/demo.mov ] && command -v ffmpeg >/dev/null 2>&1; then
-              ffmpeg -y -i qc/mac/demo.mov -c:v libx264 -pix_fmt yuv420p -movflags +faststart qc/mac/demo.mp4 >/dev/null 2>&1 && rm -f qc/mac/demo.mov || true
-            fi
+            RUN=$(python3 .scout/mac_xctestrun.py build/TestData/Build/Products 2> qc/mac/xctestrun.log)
+            perl -e 'alarm shift; exec @ARGV' 1500 xcodebuild test-without-building -xctestrun "$RUN" \
+              -only-testing:"$UI_TARGET" -destination 'platform=macOS' \
+              -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/flows.xcresult" > qc/mac/flows.log 2>&1
+            R=$?
+            python3 .scout/mac_flow_export.py "$RUNNER_TEMP/flows.xcresult" qc/mac > qc/mac/flow_export.log 2>&1
           fi
           echo $R > qc/mac/flows_exit
           echo $(( $(date +%s) - T0 )) > qc/mac/flows_secs
@@ -238,7 +228,7 @@ jobs:
             echo 1 > qc/mac/signed_exit
             exit 0
           fi
-          if [ "$(cat qc/mac/build_exit 2>/dev/null)" != "0" ] || [ ! -f qc/mac/launch_ok ] || { [ -f qc/mac/flows_exit ] && [ "$(cat qc/mac/flows_exit)" != "0" ]; }; then
+          if [ "$(cat qc/mac/build_exit 2>/dev/null)" != "0" ] || [ ! -f qc/mac/launch_ok ] || [ "$(cat qc/mac/checks_exit 2>/dev/null)" != "0" ] || [ "$(cat qc/mac/flows_exit 2>/dev/null)" != "0" ]; then
             echo "skipped: Mac verification did not pass" > qc/mac/signed_upload.log
             echo 1 > qc/mac/signed_exit
             exit 0
@@ -295,7 +285,7 @@ jobs:
         run: |
           rm -rf app/.scout/apple-keys
           mkdir -p out app/qc/mac
-          tar -C app -cz qc | "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -out out/result.bin
+          COPYFILE_DISABLE=1 tar -C app -cz qc | "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCOUT_KEY -out out/result.bin
           rm -rf app
           ls -l out
 
