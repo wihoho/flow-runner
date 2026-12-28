@@ -270,7 +270,7 @@ jobs:
                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
           while not os.path.exists(stop) and p.poll() is None:
               time.sleep(0.5)
-          for how in ("key", "int", "term"):  # "type any character to stop", then ctrl-c, then kill
+          for how in ("int", "key", "term"):  # ctrl-c (the one that works on the runner, 12-28), keypress, kill
               if p.poll() is not None:
                   break
               try:
