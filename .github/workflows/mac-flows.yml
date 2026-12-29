@@ -351,7 +351,7 @@ jobs:
             xcodebuild $XPROJ -scheme "$TARGET_SCHEME" -configuration Release -destination 'generic/platform=macOS' \
               ${APPLE_BUILD:+CURRENT_PROJECT_VERSION="$APPLE_BUILD"} \
               -archivePath "$RUNNER_TEMP/Mac.xcarchive" archive
-            SDK=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$RUNNER_TEMP"/Mac.xcarchive/Products/Applications/*.app/Info.plist)
+            SDK=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$RUNNER_TEMP"/Mac.xcarchive/Products/Applications/*.app/Contents/Info.plist)
             echo "$SDK" > qc/mac/sdk
             xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Mac.xcarchive" \
               -exportOptionsPlist "$RUNNER_TEMP/MacExportOptions.plist" -exportPath "$RUNNER_TEMP/macexport" $AUTH
