@@ -111,9 +111,27 @@ jobs:
             fi
           else
             if [ -n "$UNIT_TARGET" ]; then
+              # Continue compiling independent files/batches after an error so one run surfaces all Swift compile errors.
+              defaults write com.apple.dt.Xcode IDEBuildingContinueBuildingAfterErrors -bool YES || true
               xcodebuild test -project "$PROJ" -scheme "$SCHEME" -only-testing:"$UNIT_TARGET" \
                 -derivedDataPath build/TestData -destination 'platform=macOS' CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
                 > qc/mac/checks.log 2>&1; R=$?
+              # If compilation failed before running any unit test, retry build-for-testing without Swift batch mode
+              # so an error in file #1 of a batch cannot hide SIL/type errors in later files of the same batch.
+              if [ "$R" != "0" ] && ! grep -q "Test [Cc]ase " qc/mac/checks.log 2>/dev/null; then
+                xcodebuild build-for-testing -project "$PROJ" -scheme "$SCHEME" -only-testing:"$UNIT_TARGET" \
+                  -derivedDataPath build/TestDataSingleFile -destination 'platform=macOS' \
+                  CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO SWIFT_ENABLE_BATCH_MODE=NO \
+                  > "$RUNNER_TEMP/checks_singlefile.log" 2>&1 || true
+                if ! grep -q "unknown argument.*batch-mode" "$RUNNER_TEMP/checks_singlefile.log" 2>/dev/null && \
+                   grep -q "\.swift:[0-9]*:[0-9]*: error:" "$RUNNER_TEMP/checks_singlefile.log" 2>/dev/null; then
+                  {
+                    echo ""
+                    echo "=== Full single-file Swift compile diagnostics (all files) ==="
+                    grep -E "\.swift:[0-9]+:[0-9]+: error:" "$RUNNER_TEMP/checks_singlefile.log" | sort -u
+                  } >> qc/mac/checks.log
+                fi
+              fi
             else
               echo "The project has no unit test target" > qc/mac/checks.log; R=1
             fi
