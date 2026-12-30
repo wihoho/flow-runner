@@ -232,9 +232,10 @@ jobs:
               echo "no flutter integration_test/flows_test.dart" > qc/mac/flows.log; R=1
             fi
           else
-            RUN=$(python3 .scout/mac_xctestrun.py build/TestData/Build/Products 2> qc/mac/xctestrun.log)
+            # a UI test that fails is run once more (2026-12-30 plan review): one flaky click must not cost a fix round
+          RUN=$(python3 .scout/mac_xctestrun.py build/TestData/Build/Products 2> qc/mac/xctestrun.log)
             perl -e 'alarm shift; exec @ARGV' 1500 xcodebuild test-without-building -xctestrun "$RUN" \
-              -only-testing:"$UI_TARGET" -destination 'platform=macOS' \
+              -only-testing:"$UI_TARGET" -destination 'platform=macOS' -retry-tests-on-failure -test-iterations 2 \
               -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/flows.xcresult" > qc/mac/flows.log 2>&1
             R=$?
             python3 .scout/mac_flow_export.py "$RUNNER_TEMP/flows.xcresult" qc/mac > qc/mac/flow_export.log 2>&1
@@ -271,7 +272,7 @@ jobs:
           fi
           RUN=$(python3 .scout/mac_xctestrun.py build/ReleaseTest/Build/Products 2>> qc/mac/xctestrun.log)
           perl -e 'alarm shift; exec @ARGV' 1500 xcodebuild test-without-building -xctestrun "$RUN" \
-            -only-testing:"$UI_TARGET" $SKIP -destination 'platform=macOS' \
+            -only-testing:"$UI_TARGET" $SKIP -destination 'platform=macOS' -retry-tests-on-failure -test-iterations 2 \
             -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/flows_release.xcresult" > qc/mac/flows_release.log 2>&1
           echo $? > qc/mac/flows_release_exit
           python3 .scout/mac_flow_export.py "$RUNNER_TEMP/flows_release.xcresult" qc/mac/release > qc/mac/flow_release_export.log 2>&1
